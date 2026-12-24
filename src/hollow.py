@@ -4,12 +4,12 @@
 Usage: python3 hollow.py in.amx out.amx
 Data, publics and natives stay. Every wiped function stops the script with error 26 if the
 interpreter ever runs it. Functions the component leaves interpreted stay.
-Also used to pack the script into the component. Does not change the input. A component built from in.amx accepts out.amx.
+Also used to pack the script into the component. Does not change the input.
 """
 import struct
 import sys
 
-from amx2cpp import Amx, analyse, moves_heap
+from amx2cpp import Amx, analyse, moves_heap, redirect_size
 
 HALT, NOP, ERROR = 120, 134, 26
 
@@ -41,7 +41,7 @@ def main():
     first = {}
     for a, n, _ in ins:
         first.setdefault(n, a)
-    keep |= {a for a in size if size[a] < (16 if "sysreq.c" in first else 20)}  # too small to redirect
+    keep |= {a for a in size if size[a] < redirect_size(ins)}  # too small to redirect
     # The component copies these three instructions, so the first of each must survive.
     spare = {first.get(n) for n in ("proc", "sysreq.c", "sysreq.n", "retn")}
     code, wiped = list(amx.code), 0

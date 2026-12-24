@@ -19,32 +19,36 @@ WINDOWS = os.name == "nt"
 EXT = ".dll" if WINDOWS else ".so"
 # script: first line, last line of its own output
 TESTS = {"test": ("hello from pawn", "before bad index"), "tricks": ("tricks start", "tricks end"),
-         "server": ("server start", "before bad index")}
+         "rewrite": ("rewrite start", "before bad index"), "server": ("server start", "before bad index")}
 
 
 def build(server, work, target):
     qawno = server / "qawno"
     env = dict(os.environ, LD_LIBRARY_PATH=str(qawno))
-    for name in [*TESTS, "empty"]:
-        source = HERE.parent / "empty.pwn" if name == "empty" else HERE / f"{name}.pwn"
-        cmd = [qawno / ("pawncc.exe" if WINDOWS else "pawncc"), source, f"-i{qawno / 'include'}", f"-o{work / name}", "-;+", "-(+", "-d2"]
+    for name in [*TESTS, "empty", "version", "changed"]:
+        source = HERE.parent / "empty.pwn" if name == "empty" else HERE / f"{'version' if name == 'changed' else name}.pwn"
+        cmd = [qawno / ("pawncc.exe" if WINDOWS else "pawncc"), source, f"-i{qawno / 'include'}", f"-o{work / name}", "-;+", "-(+", "-d2"] + ["VERSION=2"] * (name == "changed")
         r = subprocess.run([str(c) for c in cmd], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if not (work / f"{name}.amx").exists():
             sys.exit(r.stdout)
-        if name != "empty":
+        if name not in ("empty", "changed"):
             ext = ".dll" if target == "windows" else ".so"
             for embed in (False, True):
                 subprocess.run([sys.executable, "-B", str(HERE.parent / "pawn2native.py"), str(work / f"{name}.amx"), "--target", target,
                                 "-o", str(work / ("embed" if embed else "plain") / (name + ext))] + ["--embed"] * embed, check=True)
 
 
-def serve(server, work, name, end, loader=None, compiled=None):
+def serve(server, work, name, end, loader=None, compiled=None, amx=None, age=0):
     run = work / "server"
     shutil.rmtree(run, ignore_errors=True)
     shutil.copytree(server, run, ignore=shutil.ignore_patterns("qawno", "*-loader.*", "scripts", "filterscripts", "gamemodes", "plugins"))
     for folder in ("gamemodes", "scripts"):
         (run / folder).mkdir(exist_ok=True)
     shutil.copy(work / f"{name}.amx", run / "gamemodes")
+    if amx:  # a changed script under the original name, this many seconds newer than the compiled one
+        target = run / "gamemodes" / "version.amx"
+        shutil.copyfile(work / f"{amx}.amx", target)
+        os.utime(target, (time.time() + age,) * 2)
     if compiled:
         shutil.copy(loader, run / "components")
         shutil.copy(compiled, run / "scripts")
@@ -95,7 +99,23 @@ def compare(server, work, loader):
             print(f"{name}, {label}: {'same output, ' + str(len(expected)) + ' lines' if ok else 'FAILED'}", flush=True)
             if not ok:
                 print(text[-3000:])
-    sys.exit(bad)
+    return bad
+
+
+def changed(server, work, loader):
+    """A changed .amx has to run as normal Pawn, and an unchanged or older one compiled."""
+    bad = 0
+    for label, script, amx, age, version, active in (
+            ("plain, unchanged", "version", "version", 60, 1, True), ("plain, changed", "version", "changed", 60, 2, False),
+            ("embed, newer", "empty", "changed", 60, 2, False), ("embed, older", "empty", "changed", -3600, 1, True),
+            ("embed, newer but the same", "empty", "version", 60, 1, True)):
+        text = serve(server, work, script, "version end", loader, work / label.split(",")[0] / ("version" + EXT), amx, age)
+        ok = f"version {version}\n" in text.replace("\r", "") and ("compiled code active" in text) == active
+        bad += not ok
+        print(f"version, {label}: {'ok' if ok else 'FAILED'}", flush=True)
+        if not ok:
+            print(text[-3000:])
+    return bad
 
 
 if __name__ == "__main__":
@@ -106,4 +126,5 @@ if __name__ == "__main__":
     if sys.argv[1] == "build":
         build(folder, out, sys.argv[4] if len(sys.argv) > 4 else "windows" if WINDOWS else "linux")
     else:
-        compare(folder, out, Path(sys.argv[4]).resolve())
+        component = Path(sys.argv[4]).resolve()
+        sys.exit(compare(folder, out, component) + changed(folder, out, component))

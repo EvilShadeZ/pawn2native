@@ -7,7 +7,7 @@
                                                     empty "main() {}" script instead of the real .amx
 
 The server keeps loading the script as usual and the compiled version takes over its code. Rebuild after
-recompiling a script: a compiled script ignores one it wasn't built from, which then runs as normal Pawn.
+recompiling a script: until then the new .amx runs as normal Pawn, also when an empty script is loaded.
 Only one script can use --embed. Functions that pause (PawnPlus tasks, sleep) or use tricks that can't be
 translated stay in Pawn.
 
@@ -24,12 +24,15 @@ import re
 import shutil
 import subprocess
 import sys
+import struct
 import tempfile
+import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SRC = HERE / "src"
-LIBS = Path("/usr/lib/i386-linux-gnu")
+LIBS = next((p for p in map(Path, ("/usr/lib/i386-linux-gnu", "/usr/lib32")) if (p / "libstdc++.so.6").exists()),
+            Path("/usr/lib/i386-linux-gnu"))  # Debian/Ubuntu, Arch
 FLAGS = "-m32 -O2 -fno-strict-aliasing -fno-stack-protector -msse2 -mfpmath=sse -mstackrealign -DPLUGIN".split()
 LINUX_FLAGS = FLAGS + ["-fPIC", "-fvisibility=hidden"]
 FREESTANDING = "-ffreestanding -fno-exceptions -fno-rtti".split()
@@ -147,7 +150,10 @@ def script(a, tmp):
     out = a.output or folder / f"{name}{'.dll' if windows else '.so'}"
     work = a.work or tmp / f"scripts-{a.target}" / name
     work.mkdir(parents=True, exist_ok=True)
-    defs = [f'-DSCRIPT_NAME="{name}"'] + (["-DEMBED"] if a.embed else [])
+    # The loader compares this with the .amx the server loads. Debug information after the script doesn't count.
+    raw = a.amx.read_bytes()
+    crc = zlib.crc32(raw[:struct.unpack_from("<I", raw)[0]])
+    defs = [f'-DSCRIPT_NAME="{name}"', f"-DSOURCE_CRC={crc}u"] + (["-DEMBED"] if a.embed else [])
 
     # Translate and compile, unless nothing changed since last time.
     parts = [SRC / f for f in ("amx2cpp.py", "runtime.h")]

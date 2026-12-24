@@ -160,7 +160,7 @@ def blocker(amx, name, args):
         return nat if YIELDS.match(nat) else None
     if name == "halt" and args[0] == 12:
         return "sleep"
-    if name == "sctrl" and args[0] == 6 or name in (
+    if name in ("lctrl", "sctrl") and args[0] == 6 or name in (
             "none", "ret", "call.pri", "jrel", "sysreq.pri", "jump.pri", "file", "line", "symbol", "srange", "symtag"):
         return " ".join([name] + [str(v) for v in args])
     # reading or changing the caller's saved frame or return address
@@ -170,9 +170,50 @@ def blocker(amx, name, args):
     return None
 
 
+# Functions whose own bytecode is rewritten while the script runs: amx_assembly fills in this one's switch table.
+REWRITTEN = {"UnsafeUnrelocateOpcode"}
+
+
+def uses_return_address(body):
+    """Can read or change its return address, such as addressof in amx_assembly: the caller has to be real bytecode."""
+    return any(4 in args and ".s" in name and name != "const.s" or name == "const.s" and args[0] == 4
+               or name in ("addr.pri", "addr.alt", "push.adr") and args[0] in (0, 4) for _, name, args in body)
+
+
+def always_fails(body):
+    """Only stops the script. Such functions are placeholders: a library replaces the calls to them at startup by
+    rewriting the bytecode, like ___ in pp_va, so the code that calls them must stay bytecode."""
+    for _, name, args in body:
+        if name == "halt":
+            return args[0] not in (0, 12)
+        if name in ("retn", "jump", "switch") or name in COND:
+            return False
+    return False
+
+
 def moves_heap(body):
     """Sets the heap or stack pointer itself. Pawn code calling it must run the original, to see the change."""
     return any(name == "sctrl" and args[0] in (2, 4, 5) for _, name, args in body)
+
+
+def redirect_size(ins):
+    """Bytes for "proc; sysreq MAGIC; retn"."""
+    return 16 if any(name == "sysreq.c" for _, name, _ in ins) else 20
+
+
+def boundary(body, end, at):
+    """The first instruction at or after this address, so code that scans the script stays in step."""
+    return next((a for a, _, _ in body if a >= at), end)
+
+
+def stub_place(ins, funcs, size, reason):
+    """Room for "sysreq RETURN; halt 0" in the unused part of a redirected function: (address, end)."""
+    room = redirect_size(ins)
+    for f, body in funcs:
+        at = boundary(body, f + size[f], f + room)
+        if f not in reason and not moves_heap(body) and at + room + 4 <= f + size[f]:
+            return at, boundary(body, f + size[f], at + room + 4)
+    return None
 
 
 def analyse(amx):
@@ -201,20 +242,36 @@ def analyse(amx):
     starts |= set(stubs)
     order = sorted(starts) + [len(amx.code) * 4]
     size = {a: b - a for a, b in zip(order, order[1:])}
+    rewritten = {a for n, a in amx.publics if n in REWRITTEN}
     for start, body in funcs:
         calls[start] = {args[0] for _, name, args in body if name == "call"}
         why = next(filter(None, (blocker(amx, name, args) for _, name, args in body)), None)
+        if start in rewritten:
+            why = "rewritten at startup"
         if why is None and calls[start] - starts:
             why = "call into the middle of a function"
         if why:
             reason[start] = why
+    # Compiled code can call into bytecode, except where the call can't come back in one go.
+    direct = {f: "return address used by" for f, body in funcs if uses_return_address(body)}
+    direct |= {f: "placeholder" for f, body in funcs if always_fails(body)}
+    for f, cs in calls.items():
+        hit = next((c for c in cs if c in direct), None)
+        if f not in reason and hit is not None:
+            reason[f] = f"{direct[hit]} {hit:#x}"
+    pausing = {f for f, body in funcs if any(
+        name in ("sysreq.c", "sysreq.n") and YIELDS.match(amx.natives[args[0]][0]) or name == "halt" and args[0] == 12
+        for _, name, args in body)}
+    if not stub_place(ins, funcs, size, reason):
+        pausing |= set(reason)
     grew = True
-    while grew:  # their callers stay too
+    while grew:  # the callers of functions that pause stay too
         grew = False
         for f, cs in calls.items():
-            hit = next((c for c in cs if c in reason), None)
-            if f not in reason and hit is not None:
-                reason[f] = f"calls {hit:#x}"
+            hit = next((c for c in cs if c in pausing), None)
+            if f not in pausing and hit is not None:
+                pausing.add(f)
+                reason.setdefault(f, f"calls {hit:#x}")
                 grew = True
     return ins, funcs, tables, stubs, starts, size, calls, reason
 
@@ -235,9 +292,11 @@ def main():
     w("#ifdef PLUGIN\n#define DATA nullptr\n#else")
     w("static const ucell DATA[] = {" + ",".join(f"{v}u" for v in amx.data) + "};")
     w("NativeDef NATIVES[] = {" + "".join(f'{{"{n}",0}},' for n, _ in amx.natives) + "{0,0}};\n#endif")
+    back = stub_place(ins, funcs, size, reason) or (0, 0)
     w(f"const Image IMG = {{DATA, {len(amx.data) * 4}u, {amx.heap_start}u, {amx.stack_top}u, "
       f"{len(amx.code) * 4}u, {h}u, {first.get('proc', 0)}u, {first.get('sysreq.c', first.get('sysreq.n', 0))}u, "
-      f"{first.get('retn', 0)}u, {0 if 'sysreq.c' in first else 1}u}};")
+      f"{first.get('retn', 0)}u, {0 if 'sysreq.c' in first else 1}u, "
+      f"{back[0]}u, {back[1]}u}};")
     if not {"sysreq.c", "sysreq.n"} & set(first):
         sys.exit("this script calls no natives, nothing to compile")
     for a in sorted(starts):
@@ -253,7 +312,7 @@ def main():
     head = out
     for start, body in sorted(funcs, key=lambda f: -len(f[1])) if bins else funcs:
         if start in reason:
-            w(f"Regs f{start:x}(ucell) {{ halt(1003); }}")  # stays interpreted, never called from here
+            w(f"Regs f{start:x}(ucell stk) {{ return interpret({start}u, stk); }}")
             continue
         if bins:
             b = min(bins)
@@ -271,7 +330,7 @@ def main():
         dead = {t for t in targets - here if t == start + size[start]}
         if targets - here - dead:
             sys.exit(f"jump out of function {start:#x}")
-        w(f"Regs f{start:x}(ucell stk) {{ ucell pri=0, alt=0, frm; PUSH(0); frm=stk; STKCHK();")
+        w(f"Regs f{start:x}(ucell stk) {{ ucell pri=0, alt=0, frm; stk-=4; frm=stk; STKCHK();")
         prev = None
         for a, name, args in body:
             if a in targets:
@@ -285,7 +344,7 @@ def main():
                     sys.exit(f"call to non-function {args[0]:#x}")
                 # the argument byte count is normally pushed right before the call
                 cnt = f"{prev[1][0]}u" if prev and prev[0] == "push.c" else "M(stk+4)"
-                w(f"PUSH({a + 8}u); {{ucell n={cnt}; Regs r=f{args[0]:x}(stk); pri=r.pri; alt=r.alt; stk+=8+n;}}")
+                w(f"PUSH({a + 8}u); M(stk-4)=frm; {{ucell n={cnt}; Regs r=f{args[0]:x}(stk); pri=r.pri; alt=r.alt; stk+=8+n;}}")
             elif name == "sysreq.c":
                 nat = amx.natives[args[0]][0]
                 if inline and nat in FLOAT_INLINE:
@@ -308,7 +367,7 @@ def main():
                 w(f"alt=stk; stk+={x};" + (" STKCHK();" if args[0] >> 31 else ""))
             elif name == "lctrl":  # unknown numbers do nothing, like in the interpreter
                 w({0: f"pri={amx.cod}u;", 1: f"pri={amx.dat}u;", 2: "pri=HEA;", 3: "pri=IMG.stack_top;",
-                   4: "pri=stk;", 5: "pri=frm;", 6: f"pri={a + 8}u;"}.get(args[0], ""))
+                   4: "pri=stk;", 5: "pri=frm;", 9: "pri=flags();"}.get(args[0], ""))
             elif name == "sctrl":  # 254 and 255 are crashdetect settings
                 w({2: "HEA=pri;", 4: "stk=pri;", 5: "frm=pri;"}.get(args[0], ""))
             elif name in CODE:
@@ -323,15 +382,16 @@ def main():
 
     # Every function's entry is redirected, so interpreted code also ends up in the compiled versions.
     # Functions that stay interpreted, or are too small for the redirect, are listed without code (0).
-    room = 16 if "sysreq.c" in first else 20
+    room = redirect_size(ins)
+    ends = {f: boundary(body, f + size[f], f + room) for f, body in funcs}
     names = {a: n for n, a in amx.publics}
     names.setdefault(amx.main, "main")
     pawn_only = set(reason) | {f for f, body in funcs if moves_heap(body) and f not in names}
     w("const PublicDef ENTRIES[] = {" + "".join(
-        f'{{"{names.get(a) or f"function {a:#x}"}",{0 if a in pawn_only or size[a] < room else f"f{a:x}"},{a}u,{int(a in names)}}},'
+        f'{{"{names.get(a) or f"function {a:#x}"}",{0 if a in pawn_only or size[a] < room else f"f{a:x}"},{a}u,{int(a in names)},{ends.get(a, a + room)}u}},'
         for a in sorted(starts)) + "};")
     w(f"const int ENTRY_COUNT = {len(starts)};")
-    w("const PublicDef PUBLICS[] = {" + "".join(f'{{"{n}",f{a:x},{a}u,1}},' for n, a in amx.publics) + "{0,0,0,0}};")
+    w("const PublicDef PUBLICS[] = {" + "".join(f'{{"{n}",f{a:x},{a}u,1,0}},' for n, a in amx.publics) + "{0,0,0,0,0}};")
     w(f"const PublicFn MAIN = {'f%x' % amx.main if amx.main in starts else '0'};")
     open(dst, "w").write("\n".join(out) + "\n")
     for _, i, text in bins:

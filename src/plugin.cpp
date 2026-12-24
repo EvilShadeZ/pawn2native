@@ -17,10 +17,12 @@ NativeDef *NATIVE_TABLE;
 static void **g_abort;
 static int g_error;
 static LogFn logprintf;
-int pawn2native_attach(void *amx, LogFn log);
+static ExecFn g_exec;
+static ucell g_heap, g_alt; // what a Pawn function left behind when it returned to compiled code
+int pawn2native_attach(void *amx, ExecFn exec, LogFn log);
 bool pawn2native_detach(void *amx);
 static AmxCallback g_previous;
-enum : ucell { MAGIC = 0x40000000 };
+enum : ucell { MAGIC = 0x40000000, RETURN = 0x7F000000 };
 
 __attribute__((noinline)) void halt(int code) {
 	g_error = code;
@@ -38,13 +40,36 @@ static __attribute__((noinline)) int enter(PublicFn fn, ucell stk, cell *result)
 	return err;
 }
 
+// The other direction: the interpreter runs the function on the same stack. It returns to the little stub at
+// IMG.back_at, which reports the heap position and ends this amx_Exec.
+Regs interpret(ucell addr, ucell stk) {
+	AMX *amx = SHELL;
+	const cell reset_stk = amx->reset_stk, reset_hea = amx->reset_hea, cip = amx->cip;
+	M(stk) = IMG.back_at;
+	amx->hea = amx->reset_hea = (cell)HEA; amx->stk = amx->reset_stk = (cell)stk;
+	amx->frm = (cell)M(stk - 4); amx->cip = (cell)addr; amx->pri = amx->alt = 0;
+	cell result = 0;
+	g_heap = HEA; g_alt = 0;
+	int err = g_exec(amx, &result, -2); // AMX_EXEC_CONT
+	amx->reset_stk = reset_stk; amx->reset_hea = reset_hea; amx->cip = cip;
+	if (err) halt(err);
+	HEA = g_heap;
+	return { (ucell)result, g_alt };
+}
+
+ucell flags() { return (ucell)SHELL->flags; }
+
 static int callback(AMX *amx, cell index, cell *result, const cell *params) {
 	if ((ucell)index < MAGIC) return g_previous(amx, index, result, params);
+	if ((ucell)index == RETURN) {
+		g_heap = (ucell)amx->hea; g_alt = (ucell)amx->alt;
+		return 0; // *result still holds the return value, "halt 0" comes next
+	}
 	const PublicDef &entry = ENTRIES[(ucell)index - MAGIC];
 	ucell stk = (ucell)amx->stk, base = stk + IMG.sysreq_n * 4; // sysreq.n pushed one more cell
 	cell frm = amx->frm;
 	HEA = (ucell)amx->hea;
-	ucell top = M(stk), saved = M(base); // the caller's frame, pushed by "proc"
+	ucell top = M(stk), saved = M(base); // the caller's frame, pushed by "proc", which the compiled function uses too
 	int err = enter(entry.fn, base + 4, result);
 	M(base) = saved; M(stk) = top;
 	amx->hea = (cell)HEA; amx->stk = (cell)stk; amx->frm = frm;
@@ -68,7 +93,7 @@ extern "C" HIDDEN const unsigned char script_image[];
 static const unsigned char *const script_image = nullptr;
 #endif
 extern "C" EXPORT const CompiledScriptApi *pawn2native_script() {
-	static const CompiledScriptApi api = { PAWN2NATIVE_API, SCRIPT_NAME, script_image, pawn2native_attach, pawn2native_detach };
+	static const CompiledScriptApi api = { PAWN2NATIVE_API, SCRIPT_NAME, SOURCE_CRC, script_image, pawn2native_attach, pawn2native_detach };
 	return &api;
 }
 
@@ -77,8 +102,9 @@ bool pawn2native_detach(void *amx) {
 	SHELL = nullptr;
 	return true;
 }
-int pawn2native_attach(void *script, LogFn log) {
+int pawn2native_attach(void *script, ExecFn exec, LogFn log) {
 	AMX *amx = (AMX *)script;
+	g_exec = exec;
 	logprintf = log;
 	const cell *h = (const cell *)(amx->base + 12); // cod dat hea stp cip publics natives libraries
 	unsigned char *data = amx->data ? amx->data : amx->base + h[1];
@@ -106,9 +132,17 @@ int pawn2native_attach(void *script, LogFn log) {
 		ucell *c = (ucell *)(code + ENTRIES[i].addr);
 		*c++ = proc; *c++ = sysreq_c; *c++ = MAGIC + i;
 		if (IMG.sysreq_n) *c++ = 0;
-		*c = retn;
+		// up to the next instruction, for libraries that scan the script's code
+		for (*c++ = retn; c < (ucell *)(code + ENTRIES[i].end);) *c++ = retn;
 		done++;
 		callbacks += ENTRIES[i].named;
+	}
+	if (IMG.back_at) {
+		ucell *c = (ucell *)(code + IMG.back_at);
+		*c++ = sysreq_c; *c++ = RETURN;
+		if (IMG.sysreq_n) *c++ = 0;
+		*c++ = *(ucell *)code; *c++ = 0; // every script starts with "halt 0"
+		while (c < (ucell *)(code + IMG.back_end)) *c++ = retn;
 	}
 	g_previous = amx->callback;
 	amx->callback = callback;
