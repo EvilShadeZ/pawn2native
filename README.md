@@ -7,7 +7,9 @@ output, including `-O2`. Experimental.
 
 ## Use
 
-Build the loader component once:
+Put the loader component in the server's `components` folder once. Download `pawn2native-loader.so` from the
+[releases](https://github.com/EvilShadeZ/pawn2native/releases) (needs glibc 2.34 or newer: Ubuntu 22.04, Debian 12),
+or build it:
 ```bash
 python3 pawn2native.py --loader path/to/server/components/pawn2native-loader.so
 ```
@@ -28,7 +30,7 @@ With `--embed`, the script is packed into the `.so` as well. The server can then
 ## Needs
 
 - Python 3.8+, g++, and the 32-bit C++ runtime (`libstdc++6:i386`). g++-multilib isn't needed.
-- For the loader: the open.mp SDK (`--sdk` or `$SDK`) and a folder with `amx/amx.h` (`--amx-headers` or `$AMXH`).
+- Only to build the loader yourself: the open.mp SDK (`--sdk` or `$SDK`) and a folder with `amx/amx.h` (`--amx-headers` or `$AMXH`).
   A SampSharp checkout next to this folder is found by itself.
 
 ## Limits
