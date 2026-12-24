@@ -74,6 +74,8 @@ typedef std::filesystem::file_time_type FileTime;
 struct Loaded {
 	const CompiledScriptApi *api;
 	bool attached;
+	StartFn start;
+	std::vector<unsigned char> code; // from before the script ran, until it has started
 };
 static std::vector<Loaded> g_scripts;
 static ICore *g_core;
@@ -177,6 +179,7 @@ static int initHook(AMX *amx, void *program) {
 struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 	PROVIDE_UID(0x34B828CF3AC46F68);
 	IPawnComponent *pawn = nullptr;
+	bool ticked = false;
 
 	StringView componentName() const override { return "Compiled script loader"; }
 	SemanticVersion componentVersion() const override { return SemanticVersion(0, 2, 0, 0); }
@@ -207,7 +210,7 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 			logLine("[pawn2native] loaded %s%s", file.c_str(), api->image ? " (can replace an empty script)" : "");
 			std::error_code error;
 			FileTime time = std::filesystem::last_write_time(std::string(FOLDER) + "/" + file, error);
-			g_scripts.push_back({ api, false });
+			g_scripts.push_back({ api, false, (StartFn)findSymbol(library, "pawn2native_start"), {} });
 			if (api->image && g_packed) logLine("[pawn2native] only one script can replace an empty one: using %s, not %s", g_packed->name, api->name);
 			else if (api->image) { g_packed = api; g_packedTime = time; }
 		}
@@ -230,16 +233,25 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 		for (Loaded &s : g_scripts)
 			if (s.api->source == sum->second && s.api->attach(script.GetAMX(), (ExecFn)pawn->getAmxFunctions()[7], logLine)) {
 				s.attached = true;
+				const unsigned char *base = *(unsigned char **)script.GetAMX(); // AMX starts with it
+				const int *h = (const int *)base;
+				if (s.start) s.code.assign(base + h[3], base + h[4]);
 				break;
 			}
 	}
 	void onAmxUnload(IPawnScript &script) override {
-		for (Loaded &s : g_scripts) s.api->detach(script.GetAMX());
+		for (Loaded &s : g_scripts) if (s.api->detach(script.GetAMX())) s.code.clear();
 		g_checksums.erase(script.GetAMX());
 		if (g_replaced == script.GetAMX()) g_replaced = nullptr;
 	}
 	void onTick(Microseconds, TimePoint) override { // by now the server has loaded its scripts
-		g_core->getEventDispatcher().removeEventHandler(this);
+		for (Loaded &s : g_scripts)
+			if (!s.code.empty()) {
+				s.start(s.code.data());
+				std::vector<unsigned char>().swap(s.code);
+			}
+		if (ticked) return;
+		ticked = true;
 		for (Loaded &s : g_scripts)
 			if (!s.attached) logLine("[pawn2native] %s: its Pawn script isn't loaded, or was changed since. A changed script runs as normal Pawn until you compile it with pawn2native.py", s.api->name);
 	}

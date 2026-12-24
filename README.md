@@ -79,6 +79,9 @@ time spent inside natives, plugins or the database stays the same.
 - Functions that jump to computed addresses or use their caller's stack frame stay in Pawn. Compiled code can call them.
 - Libraries that rewrite the script's own code at startup only work where the build recognises them. `___` from
   [pp_va](https://github.com/itsneufox/pp_va) works: functions that use it stay in Pawn. The build lists everything left in Pawn.
+- YSI rewrites the script while it starts, so such a script starts as normal Pawn. Compiled code takes over right after
+  that, except for the functions YSI changed. Tested with one large YSI 5 gamemode, not with every YSI library.
+  `--embed` does not work with it.
 - Natives are called the same way Pawn calls them, so plugins and components work as before, at the same cost.
 - crashdetect reports script errors in compiled code with the same functions, lines and values as in Pawn (compile the
   script with `-d3` for line numbers). With `--embed` it only shows addresses and callback names. Its slow-callback

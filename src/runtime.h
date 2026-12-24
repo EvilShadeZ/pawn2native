@@ -45,6 +45,9 @@ extern const PublicDef PUBLICS[];
 extern const PublicFn MAIN;
 extern const PublicDef ENTRIES[];
 extern const int ENTRY_COUNT;
+// The script rewrites itself while it starts: take over after that, without the functions it CHANGED (per entry).
+extern const bool LATE;
+extern unsigned char CHANGED[];
 
 // Supplied by host.cpp or plugin.cpp.
 extern unsigned char *D;
