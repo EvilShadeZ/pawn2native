@@ -14,6 +14,8 @@ new List:gList;
 forward OnRows(tag, const text[]);
 forward OnWait(n);
 forward OnFinish();
+forward Compiled(n);
+forward Paused(n);
 
 hook OnGameModeInit()
 {
@@ -58,8 +60,38 @@ waitTwice(n)
 	return n * 2;
 }
 
+// gives its task a result early and never pauses, so it is compiled
+public Compiled(n)
+{
+	printf("compiled yields %d", task_yield(n + 1));
+	print("compiled after yield");
+	return n + 2;
+}
+
+// the same, but pauses afterwards
+public Paused(n)
+{
+	printf("paused yields %d", task_yield(n + 1));
+	wait_ms(20);
+	print("paused after wait");
+	return n + 2;
+}
+
+bindBoth(n)
+{
+	new Task:a = task_new(), Task:b = task_new();
+	task_keep(a, true), task_keep(b, true);
+	new r = task_bind(a, "Compiled", "d", n);
+	printf("bind compiled %d state %d result %d", r, _:task_state(a), task_get_result(a));
+	r = task_bind(b, "Paused", "d", n);
+	printf("bind paused %d state %d result %d", r, _:task_state(b), task_get_result(b));
+	task_delete(a), task_delete(b);
+	return n;
+}
+
 public OnWait(n)
 {
+	printf("bound %d", bindBoth(n * 10));
 	print("before await");
 	new r = waitTwice(n);
 	printf("await returned %d", r);
