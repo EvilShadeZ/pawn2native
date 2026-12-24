@@ -49,7 +49,7 @@ def main():
         if s in keep:
             continue
         for a, n, x in b:
-            if n == "proc" or a in spare:
+            if n in ("proc", "bounds") or a in spare:  # a failed bounds check is run again to report it
                 continue
             p, cells = a // 4, 1 + len(x)
             code[p:p + cells] = [HALT, ERROR] * (cells // 2) + [NOP] * (cells % 2)

@@ -19,7 +19,8 @@ WINDOWS = os.name == "nt"
 EXT = ".dll" if WINDOWS else ".so"
 # script: first line, last line of its own output
 TESTS = {"test": ("hello from pawn", "before bad index"), "tricks": ("tricks start", "tricks end"),
-         "rewrite": ("rewrite start", "before bad index"), "server": ("server start", "before bad index")}
+         "rewrite": ("rewrite start", "before bad index"), "server": ("server start", "before bad index"),
+         "errors": ("Bounds", "ERRORS done 1")}
 
 
 def build(server, work, target):

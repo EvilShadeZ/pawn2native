@@ -18,15 +18,54 @@ static void **g_abort;
 static int g_error;
 static LogFn logprintf;
 static ExecFn g_exec;
+static unsigned char *g_code;
+static struct Where { ucell at, frm, pri; bool bounds; } g_where; // of the last error
+static ucell g_base, g_frame[3], *g_patched, g_original[2]; // see hand_over
 static ucell g_heap, g_alt; // what a Pawn function left behind when it returned to compiled code
 int pawn2native_attach(void *amx, ExecFn exec, LogFn log);
 bool pawn2native_detach(void *amx);
 static AmxCallback g_previous;
-enum : ucell { MAGIC = 0x40000000, RETURN = 0x7F000000 };
+enum : ucell { MAGIC = 0x40000000, RETURN = 0x7F000000, FAILED };
 
 __attribute__((noinline)) void halt(int code) {
 	g_error = code;
 	__builtin_longjmp(g_abort, 1);
+}
+
+__attribute__((noinline, cold)) void fail(int code, ucell at, ucell frm) {
+	SHELL->cip = (cell)at; SHELL->frm = (cell)frm;
+	g_where = { at, frm, 0, false };
+	halt(code);
+}
+__attribute__((noinline, cold)) void bad_index(ucell at, ucell frm, ucell index) {
+	SHELL->cip = (cell)at; SHELL->frm = (cell)frm;
+	g_where = { at, frm, index, true };
+	halt(4);
+}
+
+// Errors are reported by whoever runs the interpreter, such as crashdetect, from the interpreter's own registers.
+// So instead of returning the error, send the interpreter to the instruction that failed: "retn" in the redirect goes
+// to the stub at IMG.fail_at, "sysreq.c FAILED; retn", with the stack at three prepared cells.
+// A failed "bounds" is simply run again. In other places a "halt" is put over the (otherwise unused) original code.
+static bool hand_over(int err, ucell base) {
+	Where &w = g_where;
+	const PublicDef *f = nullptr;
+	for (int i = 0; i < ENTRY_COUNT && ENTRIES[i].addr <= w.at; i++) f = &ENTRIES[i];
+	if (f && err == 3 && w.at < f->end && f->end + 8 <= (f + 1 < ENTRIES + ENTRY_COUNT ? f[1].addr : IMG.code_size)) w.at = f->end;
+	const ucell cells = w.frm - 12; // over the local variables of the function that failed
+	auto stub = [&](ucell from, ucell to) { return from && w.at + 8 > from && w.at < to; };
+	if (!w.at || err == 12 || !IMG.fail_at || !f || !f->fn || w.at < f->end || stub(IMG.fail_at, IMG.fail_end) ||
+		stub(IMG.back_at, IMG.back_end) || (cell)cells < (cell)HEA + 8 || w.frm > base) return false;
+	if (!w.bounds) {
+		ucell *c = (ucell *)(g_code + w.at);
+		g_patched = c; g_original[0] = c[0]; g_original[1] = c[1];
+		c[0] = *(ucell *)g_code; c[1] = (ucell)err; // every script starts with "halt 0"
+	}
+	M(cells) = w.frm; M(cells + 4) = w.at; M(cells + 8) = 0;
+	g_base = base;
+	for (int i = 0; i < 3; i++) g_frame[i] = M(base + i * 4);
+	M(base + 4) = IMG.fail_at; M(base + 8) = cells - base - 12; // "retn" removes this many bytes of arguments
+	return true;
 }
 
 static __attribute__((noinline)) int enter(PublicFn fn, ucell stk, cell *result) {
@@ -45,14 +84,16 @@ static __attribute__((noinline)) int enter(PublicFn fn, ucell stk, cell *result)
 Regs interpret(ucell addr, ucell stk) {
 	AMX *amx = SHELL;
 	const cell reset_stk = amx->reset_stk, reset_hea = amx->reset_hea, cip = amx->cip;
+	const ucell back = M(stk), frm = M(stk - 4);
 	M(stk) = IMG.back_at;
 	amx->hea = amx->reset_hea = (cell)HEA; amx->stk = amx->reset_stk = (cell)stk;
-	amx->frm = (cell)M(stk - 4); amx->cip = (cell)addr; amx->pri = amx->alt = 0;
+	amx->frm = (cell)frm; amx->cip = (cell)addr; amx->pri = amx->alt = 0;
 	cell result = 0;
 	g_heap = HEA; g_alt = 0;
 	int err = g_exec(amx, &result, -2); // AMX_EXEC_CONT
-	amx->reset_stk = reset_stk; amx->reset_hea = reset_hea; amx->cip = cip;
-	if (err) halt(err);
+	amx->reset_stk = reset_stk; amx->reset_hea = reset_hea;
+	if (err) fail(err, back - 8, frm); // at the "call"
+	amx->cip = cip;
 	HEA = g_heap;
 	return { (ucell)result, g_alt };
 }
@@ -65,17 +106,25 @@ static int callback(AMX *amx, cell index, cell *result, const cell *params) {
 		g_heap = (ucell)amx->hea; g_alt = (ucell)amx->alt;
 		return 0; // *result still holds the return value, "halt 0" comes next
 	}
+	if ((ucell)index == FAILED) {
+		for (int i = 0; i < 3; i++) M(g_base + i * 4) = g_frame[i];
+		*result = (cell)g_where.pri;
+		return 0;
+	}
+	if (g_patched) { g_patched[0] = g_original[0]; g_patched[1] = g_original[1]; g_patched = nullptr; }
 	const PublicDef &entry = ENTRIES[(ucell)index - MAGIC];
 	ucell stk = (ucell)amx->stk, base = stk + IMG.sysreq_n * 4; // sysreq.n pushed one more cell
-	cell frm = amx->frm;
+	cell frm = amx->frm, cip = amx->cip;
 	HEA = (ucell)amx->hea;
 	ucell top = M(stk), saved = M(base); // the caller's frame, pushed by "proc", which the compiled function uses too
 	int err = enter(entry.fn, base + 4, result);
 	M(base) = saved; M(stk) = top;
-	amx->hea = (cell)HEA; amx->stk = (cell)stk; amx->frm = frm;
+	amx->hea = (cell)HEA; amx->stk = (cell)stk;
 	if (err == 12) logprintf("[pawn2native] " SCRIPT_NAME ": '%s' tried to pause inside compiled code, add its native to YIELDS", entry.name);
 	else if (err) logprintf("[pawn2native] " SCRIPT_NAME ": '%s' stopped with error %d", entry.name, err);
-	return err;
+	if (err && !hand_over(err, base)) return err; // cip still says where
+	amx->frm = frm; amx->cip = cip; amx->error = 0;
+	return 0;
 }
 
 #ifdef _WIN32
@@ -122,7 +171,8 @@ int pawn2native_attach(void *script, ExecFn exec, LogFn log) {
 	}
 	SHELL = amx; D = data;
 	NATIVE_TABLE = (NativeDef *)(amx->base + h[6]);
-	unsigned char *code = amx->base + h[0];
+	unsigned char *code = g_code = amx->base + h[0];
+	g_patched = nullptr;
 	// amx_Init may have rewritten opcodes to handler addresses, so copy them from existing code
 	ucell proc = *(ucell *)(code + IMG.proc_at);
 	ucell sysreq_c = *(ucell *)(code + IMG.sysreq_at), retn = *(ucell *)(code + IMG.retn_at);
@@ -143,6 +193,12 @@ int pawn2native_attach(void *script, ExecFn exec, LogFn log) {
 		if (IMG.sysreq_n) *c++ = 0;
 		*c++ = *(ucell *)code; *c++ = 0; // every script starts with "halt 0"
 		while (c < (ucell *)(code + IMG.back_end)) *c++ = retn;
+	}
+	if (IMG.fail_at) {
+		ucell *c = (ucell *)(code + IMG.fail_at);
+		*c++ = sysreq_c; *c++ = FAILED;
+		if (IMG.sysreq_n) *c++ = 0;
+		while (c < (ucell *)(code + IMG.fail_end)) *c++ = retn;
 	}
 	g_previous = amx->callback;
 	amx->callback = callback;

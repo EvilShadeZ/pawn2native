@@ -35,29 +35,29 @@ CODE = {
     "load.s.pri": "pri=M(frm+{0});", "load.s.alt": "alt=M(frm+{0});",
     "lref.pri": "pri=M(M({0}));", "lref.alt": "alt=M(M({0}));",
     "lref.s.pri": "pri=M(M(frm+{0}));", "lref.s.alt": "alt=M(M(frm+{0}));",
-    "load.i": "CHK(pri); pri=M(pri);", "lodb.i": "CHK(pri); pri=loadb(pri,{0});",
+    "load.i": "CHK(pri,{at}); pri=M(pri);", "lodb.i": "CHK(pri,{at}); pri=loadb(pri,{0});",
     "const.pri": "pri={0};", "const.alt": "alt={0};",
     "addr.pri": "pri=frm+{0};", "addr.alt": "alt=frm+{0};",
     "stor.pri": "M({0})=pri;", "stor.alt": "M({0})=alt;",
     "stor.s.pri": "M(frm+{0})=pri;", "stor.s.alt": "M(frm+{0})=alt;",
     "sref.pri": "M(M({0}))=pri;", "sref.alt": "M(M({0}))=alt;",
     "sref.s.pri": "M(M(frm+{0}))=pri;", "sref.s.alt": "M(M(frm+{0}))=alt;",
-    "stor.i": "CHK(alt); M(alt)=pri;", "strb.i": "CHK(alt); storeb(alt,pri,{0});",
-    "lidx": "pri=alt+pri*4; CHK(pri); pri=M(pri);",
-    "lidx.b": "pri=alt+(pri<<{0}); CHK(pri); pri=M(pri);",
+    "stor.i": "CHK(alt,{at}); M(alt)=pri;", "strb.i": "CHK(alt,{at}); storeb(alt,pri,{0});",
+    "lidx": "{{ucell a=alt+pri*4; CHK(a,{at}); pri=M(a);}}",
+    "lidx.b": "{{ucell a=alt+(pri<<{0}); CHK(a,{at}); pri=M(a);}}",
     "idxaddr": "pri=alt+pri*4;", "idxaddr.b": "pri=alt+(pri<<{0});",
     "align.pri": "if({0}<4u) pri^=4u-{0};", "align.alt": "if({0}<4u) alt^=4u-{0};",
     "move.pri": "pri=alt;", "move.alt": "alt=pri;", "xchg": "{{ucell t=pri;pri=alt;alt=t;}}",
     "push.pri": "PUSH(pri);", "push.alt": "PUSH(alt);", "push.c": "PUSH({0});",
     "push": "PUSH(M({0}));", "push.s": "PUSH(M(frm+{0}));", "push.adr": "PUSH(frm+{0});",
     "pop.pri": "POP(pri);", "pop.alt": "POP(alt);",
-    "heap": "alt=HEA; HEA+={0}; STKCHK();",
+    "heap": "alt=HEA; HEA+={0}; STKCHK({at});",
     "shl": "pri<<=(alt&31);", "shr": "pri>>=(alt&31);", "sshr": "pri=(ucell)((cell)pri>>(alt&31));",
     "shl.c.pri": "pri<<={0};", "shl.c.alt": "alt<<={0};",
     "shr.c.pri": "pri>>={0};", "shr.c.alt": "alt>>={0};",
     "smul": "pri*=alt;", "umul": "pri*=alt;", "smul.c": "pri*={0};",
-    "sdiv": "sdiv(pri,alt,pri,alt);", "sdiv.alt": "sdiv(alt,pri,pri,alt);",
-    "udiv": "udiv(pri,alt,pri,alt);", "udiv.alt": "udiv(alt,pri,pri,alt);",
+    "sdiv": "sdiv(pri,alt,pri,alt,{at},frm);", "sdiv.alt": "sdiv(alt,pri,pri,alt,{at},frm);",
+    "udiv": "udiv(pri,alt,pri,alt,{at},frm);", "udiv.alt": "udiv(alt,pri,pri,alt,{at},frm);",
     "add": "pri+=alt;", "sub": "pri=pri-alt;", "sub.alt": "pri=alt-pri;",
     "and": "pri&=alt;", "or": "pri|=alt;", "xor": "pri^=alt;",
     "not": "pri=!pri;", "neg": "pri=0u-pri;", "invert": "pri=~pri;", "add.c": "pri+={0};",
@@ -68,8 +68,8 @@ CODE = {
     "inc.pri": "pri++;", "inc.alt": "alt++;", "inc": "M({0})++;", "inc.s": "M(frm+{0})++;",
     "inc.i": "M(pri)++;", "dec.pri": "pri--;", "dec.alt": "alt--;", "dec": "M({0})--;",
     "dec.s": "M(frm+{0})--;", "dec.i": "M(pri)--;",
-    "movs": "movs(alt,pri,{0});", "cmps": "pri=cmps(alt,pri,{0});", "fill": "fill(alt,pri,{0});",
-    "halt": "halt({0});", "bounds": "if(pri>{0}) halt(4);",
+    "movs": "movs(alt,pri,{0},{at},frm);", "cmps": "pri=cmps(alt,pri,{0},{at},frm);", "fill": "fill(alt,pri,{0},{at},frm);",
+    "halt": "fail({0},{at},frm);", "bounds": "BOUNDS({0},{at});",
     "swap.pri": "{{ucell t=M(stk);M(stk)=pri;pri=t;}}", "swap.alt": "{{ucell t=M(stk);M(stk)=alt;alt=t;}}",
     "nop": "", "break": "", "push.r": "for(ucell i=0;i<{0};i++) PUSH(pri);",
     "load.both": "pri=M({0}); alt=M({1});", "load.s.both": "pri=M(frm+{0}); alt=M(frm+{1});",
@@ -206,14 +206,28 @@ def boundary(body, end, at):
     return next((a for a, _, _ in body if a >= at), end)
 
 
-def stub_place(ins, funcs, size, reason):
-    """Room for "sysreq RETURN; halt 0" in the unused part of a redirected function: (address, end)."""
+FAILS = re.compile(r"bounds|.*\.i$|strb|lodb|lidx|[su]div|halt|stack|heap|movs|cmps|fill|call|sysreq")
+
+
+def stub_place(ins, funcs, size, reason, need=4, after=0):
+    """Room for a few instructions, this much more than a redirect, in the unused part of a redirected function after
+    this address: (address, end)."""
     room = redirect_size(ins)
+    fallback = None
     for f, body in funcs:
-        at = boundary(body, f + size[f], f + room)
-        if f not in reason and not moves_heap(body) and at + room + 4 <= f + size[f]:
-            return at, boundary(body, f + size[f], at + room + 4)
-    return None
+        if f in reason or moves_heap(body):
+            continue
+        start = boundary(body, f + size[f], f + room)
+        for i, (at, _, _) in enumerate(body):
+            end = at + room + need
+            if at < max(start, after) or end > f + size[f]:
+                continue
+            place = at, boundary(body, f + size[f], end)
+            fallback = fallback or place
+            # An error in the original code at this place could not be shown exactly, so prefer one without any.
+            if at > start and not any(a < end and FAILS.match(name) for a, name, _ in body[i - 1:]):
+                return place
+    return fallback
 
 
 def analyse(amx):
@@ -293,10 +307,11 @@ def main():
     w("static const ucell DATA[] = {" + ",".join(f"{v}u" for v in amx.data) + "};")
     w("NativeDef NATIVES[] = {" + "".join(f'{{"{n}",0}},' for n, _ in amx.natives) + "{0,0}};\n#endif")
     back = stub_place(ins, funcs, size, reason) or (0, 0)
+    failed = stub_place(ins, funcs, size, reason, -4, back[1]) or (0, 0)
     w(f"const Image IMG = {{DATA, {len(amx.data) * 4}u, {amx.heap_start}u, {amx.stack_top}u, "
       f"{len(amx.code) * 4}u, {h}u, {first.get('proc', 0)}u, {first.get('sysreq.c', first.get('sysreq.n', 0))}u, "
       f"{first.get('retn', 0)}u, {0 if 'sysreq.c' in first else 1}u, "
-      f"{back[0]}u, {back[1]}u}};")
+      f"{back[0]}u, {back[1]}u, {failed[0]}u, {failed[1]}u}};")
     if not {"sysreq.c", "sysreq.n"} & set(first):
         sys.exit("this script calls no natives, nothing to compile")
     for a in sorted(starts):
@@ -308,6 +323,7 @@ def main():
     # Large scripts: spread functions over several files (out.1.cpp, ...) by size, to compile in parallel.
     parts = max(1, len(ins) // 25000)
     decls = ['#include "runtime.h"'] + [f"Regs f{a:x}(ucell stk);" for a in sorted(starts)]
+    room = redirect_size(ins)
     bins = [[0, i, []] for i in range(parts)] if parts > 1 else []
     head = out
     for start, body in sorted(funcs, key=lambda f: -len(f[1])) if bins else funcs:
@@ -330,7 +346,7 @@ def main():
         dead = {t for t in targets - here if t == start + size[start]}
         if targets - here - dead:
             sys.exit(f"jump out of function {start:#x}")
-        w(f"Regs f{start:x}(ucell stk) {{ ucell pri=0, alt=0, frm; stk-=4; frm=stk; STKCHK();")
+        w(f"Regs f{start:x}(ucell stk) {{ ucell pri=0, alt=0, frm; stk-=4; frm=stk; STKCHK({boundary(body, start, start + room)}u);")
         prev = None
         for a, name, args in body:
             if a in targets:
@@ -350,9 +366,9 @@ def main():
                 if inline and nat in FLOAT_INLINE:
                     w(FLOAT_INLINE[nat])
                 else:
-                    w(f"pri=sysreq({args[0]},stk,frm);")
+                    w(f"pri=sysreq({args[0]},stk,frm,{a}u,{a + 8}u);")
             elif name == "sysreq.n":
-                w(f"PUSH({args[1]}u); pri=sysreq({args[0]},stk,frm); stk+={args[1]}u+4;")
+                w(f"PUSH({args[1]}u); pri=sysreq({args[0]},stk,frm,{a}u,{a + 12}u); stk+={args[1]}u+4;")
             elif name == "retn":
                 w("return {pri,alt};")
             elif name == "jump":
@@ -364,14 +380,14 @@ def main():
                 cases = "".join(f"case {t[i]}u: goto L{t[i + 1]:x};" for i in range(2, len(t), 2))
                 w(f"switch(pri) {{ {cases} default: goto L{t[1]:x}; }}")
             elif name == "stack":
-                w(f"alt=stk; stk+={x};" + (" STKCHK();" if args[0] >> 31 else ""))
+                w(f"alt=stk; stk+={x};" + (f" STKCHK({a}u);" if args[0] >> 31 else ""))
             elif name == "lctrl":  # unknown numbers do nothing, like in the interpreter
                 w({0: f"pri={amx.cod}u;", 1: f"pri={amx.dat}u;", 2: "pri=HEA;", 3: "pri=IMG.stack_top;",
                    4: "pri=stk;", 5: "pri=frm;", 9: "pri=flags();"}.get(args[0], ""))
             elif name == "sctrl":  # 254 and 255 are crashdetect settings
                 w({2: "HEA=pri;", 4: "stk=pri;", 5: "frm=pri;"}.get(args[0], ""))
             elif name in CODE:
-                w(CODE[name].format(*[f"{v}u" for v in args]))
+                w(CODE[name].format(*[f"{v}u" for v in args], at=f"{a}u"))
             else:
                 sys.exit(f"no translation for {name}")
             prev = (name, args)
@@ -382,7 +398,6 @@ def main():
 
     # Every function's entry is redirected, so interpreted code also ends up in the compiled versions.
     # Functions that stay interpreted, or are too small for the redirect, are listed without code (0).
-    room = redirect_size(ins)
     ends = {f: boundary(body, f + size[f], f + room) for f, body in funcs}
     names = {a: n for n, a in amx.publics}
     names.setdefault(amx.main, "main")
