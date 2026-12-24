@@ -1,4 +1,4 @@
-// What a compiled script (.so in the scripts folder) offers to the loader component.
+// What a compiled script (.so or .dll in the scripts folder) offers to the loader component.
 #pragma once
 enum { PAWN2NATIVE_API = 1 };
 typedef void (*LogFn)(const char *, ...);

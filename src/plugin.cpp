@@ -53,12 +53,21 @@ static int callback(AMX *amx, cell index, cell *result, const cell *params) {
 	return err;
 }
 
+#ifdef _WIN32
+#define EXPORT __declspec(dllexport)
+#define HIDDEN
+// The entry point Windows expects in every DLL. There is nothing to set up.
+extern "C" int __stdcall DllMainCRTStartup(void *, unsigned, void *) { return 1; }
+#else
+#define EXPORT __attribute__((visibility("default")))
+#define HIDDEN __attribute__((visibility("hidden")))
+#endif
 #ifdef EMBED
-extern "C" __attribute__((visibility("hidden"))) const unsigned char script_image[];
+extern "C" HIDDEN const unsigned char script_image[];
 #else
 static const unsigned char *const script_image = nullptr;
 #endif
-extern "C" __attribute__((visibility("default"))) const CompiledScriptApi *pawn2native_script() {
+extern "C" EXPORT const CompiledScriptApi *pawn2native_script() {
 	static const CompiledScriptApi api = { PAWN2NATIVE_API, SCRIPT_NAME, script_image, pawn2native_attach, pawn2native_detach };
 	return &api;
 }
