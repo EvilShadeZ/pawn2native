@@ -122,7 +122,7 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 	IPawnComponent *pawn = nullptr;
 
 	StringView componentName() const override { return "Compiled script loader"; }
-	SemanticVersion componentVersion() const override { return SemanticVersion(0, 1, 0, 0); }
+	SemanticVersion componentVersion() const override { return SemanticVersion(0, 2, 0, 0); }
 	void onLoad(ICore *core) override {
 		g_core = core;
 		core->getEventDispatcher().addEventHandler(this);
