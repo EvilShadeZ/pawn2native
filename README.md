@@ -41,36 +41,34 @@ With `--embed`, the script is packed into the `.so` as well. The server can then
 
 ## Speed
 
-How long one round of each test in [`tests/bench.pwn`](tests/bench.pwn) takes as a normal `.amx` and compiled:
+Time for one round of each test in [`tests/bench.pwn`](tests/bench.pwn). **Lower is faster.**
 
-| Test | What one round does | `.amx` | Compiled | Compiled is |
+| Test | Pawn | Pawn + crashdetect | Compiled | Compiled + crashdetect |
 |---|---|---|---|---|
-| Sieve | finds the primes below 5,000 in a global array | 177 µs | 11.6 µs | 15× faster |
-| Text | makes a 60 letter sentence upper case and removes its spaces, letter by letter | 2.4 µs | 0.20 µs | 12× faster |
-| Sort | insertion sort of 500 numbers | 1.8 ms | 0.16 ms | 11× faster |
-| Loops | 10,000 loop rounds of integer maths | 106 µs | 12.1 µs | 9× faster |
-| Distances | compares 100 player positions with 200 places: 20,000 3D distance checks with floats, no natives for positions | 3.3 ms | 0.43 ms | 7× faster |
-| Calls | 8,361 calls of a tiny script function (recursive `fib(18)`) | 94 µs | 26.6 µs | 3.5× faster |
-| Natives | 2,000 calls of `IsPlayerConnected` and `GetPlayerState` | 37 µs | 21 µs | 1.7× faster |
-| Formatting | 100 calls of `format` with a string, a number and a float | 17.9 µs | 16.2 µs | 1.1× faster |
-| Callbacks | 1,000 calls of an empty callback through `CallLocalFunction` | 58 µs | 63 µs | about the same |
+| Loops | 106 µs | 277 µs | **12 µs** | **12 µs** |
+| Sieve | 177 µs | 366 µs | **12 µs** | **11 µs** |
+| Sort | 1800 µs | 3300 µs | **160 µs** | **160 µs** |
+| Distances | 3300 µs | 8000 µs | **430 µs** | **430 µs** |
+| Text | 2.4 µs | 4.5 µs | **0.2 µs** | **0.2 µs** |
+| Calls | 94 µs | 171 µs | **27 µs** | **27 µs** |
+| Natives | 37 µs | 101 µs | **21 µs** | **20 µs** |
+| Formatting | 18 µs | 22 µs | **16 µs** | **16 µs** |
+| Callbacks | 58 µs | 147 µs | **63 µs** | **117 µs** |
 
-The same tests with the crashdetect plugin loaded:
+The crashdetect plugin slows Pawn down. Compiled code runs at the same speed with it, except for callbacks.
 
-| Test | `.amx` | Compiled | Compiled is |
-|---|---|---|---|
-| Sieve | 366 µs | 11.4 µs | 32× faster |
-| Text | 4.5 µs | 0.20 µs | 22× faster |
-| Sort | 3.3 ms | 0.16 ms | 21× faster |
-| Loops | 277 µs | 12.0 µs | 23× faster |
-| Distances | 8.0 ms | 0.43 ms | 18× faster |
-| Calls | 171 µs | 26.6 µs | 6× faster |
-| Natives | 101 µs | 20 µs | 5× faster |
-| Formatting | 22.1 µs | 16.1 µs | 1.4× faster |
-| Callbacks | 147 µs | 117 µs | 1.3× faster |
+What one round does:
 
-crashdetect doesn't make anything faster. It slows normal Pawn down, up to about three times, and hardly affects compiled
-loops, so the difference between the two is larger.
+- **Loops:** 10,000 loop rounds of integer maths.
+- **Sieve:** finds the prime numbers below 5,000 in a global array.
+- **Sort:** insertion sort of 500 numbers.
+- **Distances:** compares 100 player positions with 200 places, 20,000 distance checks in 3D. The positions are already in
+  arrays, so no natives are used to get them.
+- **Text:** makes a 60 letter sentence upper case and removes its spaces, letter by letter.
+- **Calls:** 8,361 calls of a tiny script function (recursive `fib(18)`).
+- **Natives:** 2,000 calls of `IsPlayerConnected` and `GetPlayerState`.
+- **Formatting:** 100 calls of `format` with a string, a number and a float.
+- **Callbacks:** 1,000 calls of an empty callback through `CallLocalFunction`.
 
 These are small loops on a Ryzen 7 5800X (Linux, `-O1`), not a real gamemode: work done in Pawn gets much faster, while
 time spent inside natives, plugins or the database stays the same.
