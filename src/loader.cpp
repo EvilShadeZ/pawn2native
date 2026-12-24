@@ -1,4 +1,4 @@
-// open.mp component that loads every compiled script (*.so from pawn2native.py) in the server's scripts folder
+// open.mp component that loads every compiled script (.so or .dll from pawn2native.py) in the server's scripts folder
 // and connects each one to the Pawn script it was built from. Needs the open.mp SDK.
 #include <sdk.hpp>
 #include <Server/Components/Pawn/pawn.hpp>
@@ -7,14 +7,66 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dirent.h>
-#include <dlfcn.h>
 #include <string>
-#include <sys/mman.h>
 #include <vector>
 #include "script_api.h"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dirent.h>
+#include <dlfcn.h>
+#include <sys/mman.h>
+#endif
 
 static const char FOLDER[] = "scripts";
+
+// The parts that differ between Windows and Linux.
+#ifdef _WIN32
+static const std::string EXTENSION = ".dll";
+typedef HMODULE Library;
+static std::vector<std::string> listFolder() {
+	std::vector<std::string> files;
+	WIN32_FIND_DATAA entry;
+	HANDLE find = FindFirstFileA((std::string(FOLDER) + "\\*").c_str(), &entry);
+	if (find == INVALID_HANDLE_VALUE) return files;
+	do files.push_back(entry.cFileName);
+	while (FindNextFileA(find, &entry));
+	FindClose(find);
+	return files;
+}
+static Library openLibrary(const std::string &file) { return LoadLibraryA((std::string(FOLDER) + "\\" + file).c_str()); }
+static void *findSymbol(Library library, const char *name) { return (void *)GetProcAddress(library, name); }
+static void closeLibrary(Library library) { FreeLibrary(library); }
+static std::string lastError() { return "Windows error " + std::to_string(GetLastError()); }
+static bool makeWritable(void *code) {
+	DWORD old;
+	return VirtualProtect(code, 5, PAGE_EXECUTE_READWRITE, &old) != 0;
+}
+#else
+static const std::string EXTENSION = ".so";
+typedef void *Library;
+static std::vector<std::string> listFolder() {
+	std::vector<std::string> files;
+	if (DIR *dir = opendir(FOLDER)) {
+		while (dirent *entry = readdir(dir)) files.push_back(entry->d_name);
+		closedir(dir);
+	}
+	return files;
+}
+static Library openLibrary(const std::string &file) {
+	return dlopen((std::string("./") + FOLDER + "/" + file).c_str(), RTLD_NOW | RTLD_LOCAL);
+}
+static void *findSymbol(Library library, const char *name) { return dlsym(library, name); }
+static void closeLibrary(Library library) { dlclose(library); }
+static std::string lastError() { return dlerror(); }
+static bool makeWritable(void *code) {
+	size_t page = (size_t)code & ~(size_t)4095;
+	return !mprotect((void *)page, 8192, PROT_READ | PROT_WRITE | PROT_EXEC);
+}
+#endif
 
 struct Loaded {
 	const CompiledScriptApi *api;
@@ -78,26 +130,21 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 
 	void loadFolder() {
 		std::vector<std::string> files;
-		if (DIR *dir = opendir(FOLDER)) {
-			while (dirent *entry = readdir(dir)) {
-				std::string file = entry->d_name;
-				if (file.size() > 3 && file[0] != '.' && file.compare(file.size() - 3, 3, ".so") == 0) files.push_back(file);
-			}
-			closedir(dir);
-		}
+		for (const std::string &file : listFolder())
+			if (file.size() > EXTENSION.size() && file[0] != '.' && file.compare(file.size() - EXTENSION.size(), std::string::npos, EXTENSION) == 0)
+				files.push_back(file);
 		std::sort(files.begin(), files.end());
 		for (const std::string &file : files) {
-			std::string path = std::string("./") + FOLDER + "/" + file;
-			void *library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+			Library library = openLibrary(file);
 			if (!library) {
-				logLine("[pawn2native] can't load %s: %s", file.c_str(), dlerror());
+				logLine("[pawn2native] can't load %s: %s", file.c_str(), lastError().c_str());
 				continue;
 			}
-			auto get = (const CompiledScriptApi *(*)())dlsym(library, "pawn2native_script");
+			auto get = (const CompiledScriptApi *(*)())findSymbol(library, "pawn2native_script");
 			const CompiledScriptApi *api = get ? get() : nullptr;
 			if (!api || api->version != PAWN2NATIVE_API) {
 				logLine("[pawn2native] %s isn't a compiled script for this loader, rebuild it with pawn2native.py", file.c_str());
-				dlclose(library);
+				closeLibrary(library);
 				continue;
 			}
 			logLine("[pawn2native] loaded %s%s", file.c_str(), api->image ? " (can replace an empty script)" : "");
@@ -115,8 +162,7 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 		if (!g_packed) return;
 		g_init = (unsigned char *)pawn->getAmxFunctions()[20]; // amx_Init
 		memcpy(g_saved, g_init, 5);
-		size_t page = (size_t)g_init & ~(size_t)4095;
-		if (!mprotect((void *)page, 8192, PROT_READ | PROT_WRITE | PROT_EXEC)) patchInit(true);
+		if (makeWritable(g_init)) patchInit(true);
 		else logLine("[pawn2native] can't replace empty scripts here, load the real .amx");
 	}
 	void onAmxLoad(IPawnScript &script) override {

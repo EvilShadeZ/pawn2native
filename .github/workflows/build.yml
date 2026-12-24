@@ -1,0 +1,74 @@
+name: build
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+env:
+  SERVER_VERSION: v1.6.7.3218
+  SDK_COMMIT: 473b732b2de159773b2e2908fd11aa99f07db284
+  PAWN_COMMIT: 5904ab8eac2a24706f303422cf1c307b319f76f0 # has amx/amx.h
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: openmultiplayer/open.mp-sdk, ref: "${{ env.SDK_COMMIT }}", submodules: recursive, path: deps/sdk }
+      - uses: actions/checkout@v4
+        with: { repository: openmultiplayer/compiler, ref: "${{ env.PAWN_COMMIT }}", path: deps/pawn }
+      - name: Install compilers
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -q
+          sudo apt-get install -qy g++-mingw-w64-i686 libc6:i386 libstdc++6:i386
+      - name: Download the server
+        run: |
+          gh release download $SERVER_VERSION --repo openmultiplayer/open.mp --pattern open.mp-linux-x86.tar.gz --dir deps
+          tar xzf deps/open.mp-linux-x86.tar.gz -C deps
+        env: { GH_TOKEN: "${{ github.token }}" }
+      - name: Build the loader
+        run: |
+          python3 pawn2native.py --loader out/pawn2native-loader.so --sdk deps/sdk --amx-headers deps/pawn/source
+          strip -s out/pawn2native-loader.so
+      - name: Compile the test scripts for Linux and Windows
+        run: |
+          python3 tests/compare.py build deps/Server out/linux linux
+          python3 tests/compare.py build deps/Server out/windows windows
+      - name: Test
+        run: python3 tests/compare.py run deps/Server out/linux out/pawn2native-loader.so
+      - uses: actions/upload-artifact@v4
+        with: { name: loader-linux, path: out/pawn2native-loader.so }
+      - uses: actions/upload-artifact@v4
+        with: { name: windows-tests, path: out/windows }
+  windows:
+    needs: linux
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: openmultiplayer/open.mp-sdk, ref: "${{ env.SDK_COMMIT }}", submodules: recursive, path: deps/sdk }
+      - uses: actions/checkout@v4
+        with: { repository: openmultiplayer/compiler, ref: "${{ env.PAWN_COMMIT }}", path: deps/pawn }
+      - name: Build the loader
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars32.bat"
+          mkdir out
+          cl /nologo /LD /MT /O2 /EHsc /std:c++17 /W0 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DHAVE_STDINT_H ^
+            /Dnssv_CONFIG_SELECT_STRING_VIEW=nssv_STRING_VIEW_NONSTD /Dspan_CONFIG_SELECT_SPAN=span_SPAN_NONSTD ^
+            /Ideps\pawn\source /Ideps\sdk\include /Ideps\sdk\lib\glm /Ideps\sdk\lib\robin-hood-hashing\src\include ^
+            /Ideps\sdk\lib\span-lite\include /Ideps\sdk\lib\string-view-lite\include ^
+            src\loader.cpp /Foout\ /Fe:out\pawn2native-loader.dll
+      - name: Download the server
+        shell: bash
+        run: |
+          gh release download $SERVER_VERSION --repo openmultiplayer/open.mp --pattern open.mp-win-x86.zip --dir deps
+          7z x deps/open.mp-win-x86.zip -odeps > /dev/null
+        env: { GH_TOKEN: "${{ github.token }}" }
+      - uses: actions/download-artifact@v4
+        with: { name: windows-tests, path: out/windows }
+      - name: Test
+        run: python tests/compare.py run deps/Server out/windows out/pawn2native-loader.dll
+      - uses: actions/upload-artifact@v4
+        with: { name: loader-windows, path: out/pawn2native-loader.dll }
