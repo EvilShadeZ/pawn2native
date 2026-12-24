@@ -19,6 +19,7 @@ public Nothing(n) { if (n > 5) return 9; return 0; }
 public Changes(n, &out, text[]) { out = n + 1; text[0] = 'X'; return out * 2; }
 
 // Plain hooks: 0 goes on, anything else stops and is the result.
+#include <pp_hooks>
 hook OnAsk(n)
 {
 	printf("  first hook %d", n);
@@ -66,10 +67,31 @@ public OnAsk(n)
 }
 change(&value, to) { value = to + 1; }
 
+#include <pp_hooks>
 hook ret OnAskText(&ret, n, const text[])
 {
 	ret = strlen(text) * n;
-	return n > 1 ? HOOK_STOP : HOOK_CONTINUE;
+	return n == 2 ? HOOK_STOP : HOOK_CONTINUE;
+}
+// Hooks with fewer parameters than the callback.
+#include <pp_hooks>
+hook OnAskText(n)
+{
+	printf("  one parameter %d", n);
+	return n == 3 ? 33 : HOOK_CONTINUE;
+}
+#include <pp_hooks>
+hook OnAskText()
+{
+	print("  no parameters");
+	return HOOK_CONTINUE;
+}
+#include <pp_hooks>
+hook ret OnAskText(&ret)
+{
+	print("  only ret");
+	ret = 70;
+	return HOOK_CONTINUE;
 }
 public OnAskText(n, const text[])
 {
@@ -78,18 +100,23 @@ public OnAskText(n, const text[])
 }
 
 // There is no public with these names.
+#include <pp_hooks>
 hook OnOnlyHooks(n) return n == 1 ? 11 : HOOK_CONTINUE;
+#include <pp_hooks>
 hook ret OnOnlyHooks(&ret, n)
 {
 	if (n == 2) { ret = 22; return HOOK_STOP; }
 	return HOOK_CONTINUE;
 }
+#include <pp_hooks>
 hook OnDialogOnly(n) return n;
 
+#include <pp_hooks>
 hook native GetTickCount()
 {
 	return 1234;
 }
+#include <pp_hooks>
 hook native SetGameModeText(const string[])
 {
 	printf("  native hook '%s'", string);
@@ -113,7 +140,7 @@ main()
 	}
 	printf("remote result %d %d", CallRemoteFunction("OnAsk", "i", 5), CallRemoteFunction("OnAsk", "i", 0));
 	printf("pawnplus result %d", pawn_call_public("OnAsk", "d", 5));
-	printf("text results %d %d", CallLocalFunction("OnAskText", "is", 1, "321"), CallLocalFunction("OnAskText", "is", 2, "321"));
+	for (new n = 0; n < 4; n++) printf("text result %d", CallLocalFunction("OnAskText", "is", n, "321"));
 	for (new n = 0; n < 3; n++) printf("only hooks %d, default 0: %d", CallLocalFunction("OnOnlyHooks", "i", n), CallLocalFunction("OnDialogOnly", "i", n));
 	printf("native hooks %d %d", GetTickCount(), _:SetGameModeText("mode"));
 	print("returns end");

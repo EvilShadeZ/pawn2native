@@ -88,12 +88,14 @@ loops()
 	printf("next %d prev %d", Iter_Next(Team[0], 3), Iter_Prev(Team[0], 3));
 }
 
+#include <pp_hooks>
 hook OnPlayerConnect(playerid)
 {
 	printf("connect, in Character %d", Iter_Contains(Character, playerid));
 	return 1;
 }
 
+#include <pp_hooks>
 hook OnPlayerDisconnect(playerid, reason)
 {
 	printf("disconnect, in Character %d", Iter_Contains(Character, playerid));
