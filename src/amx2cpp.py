@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Proof of concept: translate a compiled Pawn .amx (file version 8, 32-bit cells) to C++.
 
-Usage: python3 amx2cpp.py in.amx out.cpp [--no-inline-floats]
+Usage: python3 amx2cpp.py in.amx out.cpp [--no-inline-floats] [--windows]
 
 Every Pawn function becomes one C++ function. Globals, stack and heap stay in one
 AMX-style memory block (D), so all addresses mean the same as in the interpreter.
@@ -44,8 +44,8 @@ CODE = {
     "sref.s.pri": "M(M(frm+{0}))=pri;", "sref.s.alt": "M(M(frm+{0}))=alt;",
     "stor.i": "CHK(alt,{at}); M(alt)=pri;", "strb.i": "CHK(alt,{at}); storeb(alt,pri,{0});",
     "lidx": "{{ucell a=alt+pri*4; CHK(a,{at}); pri=M(a);}}",
-    "lidx.b": "{{ucell a=alt+(pri<<{0}); CHK(a,{at}); pri=M(a);}}",
-    "idxaddr": "pri=alt+pri*4;", "idxaddr.b": "pri=alt+(pri<<{0});",
+    "lidx.b": "{{ucell a=alt+(pri<<({0}&31)); CHK(a,{at}); pri=M(a);}}",
+    "idxaddr": "pri=alt+pri*4;", "idxaddr.b": "pri=alt+(pri<<({0}&31));",
     "align.pri": "if({0}<4u) pri^=4u-{0};", "align.alt": "if({0}<4u) alt^=4u-{0};",
     "move.pri": "pri=alt;", "move.alt": "alt=pri;", "xchg": "{{ucell t=pri;pri=alt;alt=t;}}",
     "push.pri": "PUSH(pri);", "push.alt": "PUSH(alt);", "push.c": "PUSH({0});",
@@ -53,10 +53,10 @@ CODE = {
     "pop.pri": "POP(pri);", "pop.alt": "POP(alt);",
     "heap": "alt=HEA; HEA+={0}; STKCHK({at});",
     "shl": "pri<<=(alt&31);", "shr": "pri>>=(alt&31);", "sshr": "pri=(ucell)((cell)pri>>(alt&31));",
-    "shl.c.pri": "pri<<={0};", "shl.c.alt": "alt<<={0};",
-    "shr.c.pri": "pri>>={0};", "shr.c.alt": "alt>>={0};",
+    "shl.c.pri": "pri<<=({0}&31);", "shl.c.alt": "alt<<=({0}&31);",
+    "shr.c.pri": "pri>>=({0}&31);", "shr.c.alt": "alt>>=({0}&31);",
     "smul": "pri*=alt;", "umul": "pri*=alt;", "smul.c": "pri*={0};",
-    "sdiv": "sdiv(pri,alt,pri,alt,{at},frm);", "sdiv.alt": "sdiv(alt,pri,pri,alt,{at},frm);",
+    "sdiv": "sdiv(pri,alt,pri,alt,{at},frm,true);", "sdiv.alt": "sdiv(alt,pri,pri,alt,{at},frm,false);",
     "udiv": "udiv(pri,alt,pri,alt,{at},frm);", "udiv.alt": "udiv(alt,pri,pri,alt,{at},frm);",
     "add": "pri+=alt;", "sub": "pri=pri-alt;", "sub.alt": "pri=alt-pri;",
     "and": "pri&=alt;", "or": "pri|=alt;", "xor": "pri^=alt;",
@@ -68,7 +68,7 @@ CODE = {
     "inc.pri": "pri++;", "inc.alt": "alt++;", "inc": "M({0})++;", "inc.s": "M(frm+{0})++;",
     "inc.i": "M(pri)++;", "dec.pri": "pri--;", "dec.alt": "alt--;", "dec": "M({0})--;",
     "dec.s": "M(frm+{0})--;", "dec.i": "M(pri)--;",
-    "movs": "movs(alt,pri,{0},{at},frm);", "cmps": "pri=cmps(alt,pri,{0},{at},frm);", "fill": "fill(alt,pri,{0},{at},frm);",
+    "movs": "movs(alt,pri,{0},stk,{at},frm);", "cmps": "pri=cmps(alt,pri,{0},stk,{at},frm);", "fill": "fill(alt,pri,{0},stk,{at},frm);",
     "halt": "fail({0},{at},frm);", "bounds": "BOUNDS({0},{at});",
     "swap.pri": "{{ucell t=M(stk);M(stk)=pri;pri=t;}}", "swap.alt": "{{ucell t=M(stk);M(stk)=alt;alt=t;}}",
     "nop": "", "break": "", "push.r": "for(ucell i=0;i<{0};i++) PUSH(pri);",
@@ -113,7 +113,7 @@ class Amx:
             list(struct.unpack_from(f"<{(hea - cod) // 4}I", b, cod))
         self.code, self.data = body[:(dat - cod) // 4], body[(dat - cod) // 4:]
         self.cod, self.dat = cod, dat
-        self.heap_start, self.stack_top, self.main = hea - dat, stp - dat, cip
+        self.heap_start, self.stack_top, self.main = hea - dat, stp - dat - 4, cip  # like amx_Init
 
         def table(start, end):
             out = []
@@ -159,8 +159,8 @@ def blocker(amx, name, args):
     if name in ("sysreq.c", "sysreq.n"):
         nat = amx.natives[args[0]][0]
         return nat if YIELDS.match(nat) else None
-    if name == "halt" and args[0] == 12:
-        return "sleep"
+    if name == "halt" and args[0] in (0, 12):
+        return "sleep" if args[0] else "stops the script without an error"
     if name in ("lctrl", "sctrl") and args[0] == 6 or name in (
             "none", "ret", "call.pri", "jrel", "sysreq.pri", "jump.pri", "file", "line", "symbol", "srange", "symtag"):
         return " ".join([name] + [str(v) for v in args])
@@ -202,6 +202,47 @@ def always_fails(body):
         if name in ("retn", "jump", "switch") or name in COND:
             return False
     return False
+
+
+def takes_register(body):
+    """Hand-written functions can use a value that their caller left in a register. A compiled call doesn't pass those on."""
+    known = set()
+    for _, name, args in body[1:]:
+        code = {**CODE, **COND, "stack": "alt=stk;", "lctrl": "pri=0;", "sctrl": "HEA=pri;", "switch": "HEA=pri;"}.get(name)
+        if code is None:  # a call, a native or the end
+            return False
+        code = re.sub(r"POP\((\w+)\)", r"\1=0", code)
+        for reg in ("pri", "alt"):
+            if reg not in known and re.search(rf"\b{reg}\b(?!=[^=])", code):
+                return True
+        known |= {reg for reg in ("pri", "alt") if re.search(rf"\b{reg}=[^=]", code)}
+        if name in COND or name in ("jump", "switch", "halt") or known == {"pri", "alt"}:
+            return False
+    return False
+
+
+def changes_arguments(body):
+    """Changes how many arguments it takes off the stack when it returns. A compiled call doesn't look at that."""
+    return any(args[:1] == [8] and name in ("stor.s.pri", "stor.s.alt", "inc.s", "dec.s", "zero.s", "const.s") for _, name, args in body)
+
+
+def cases_found(table, windows):
+    """The interpreter looks for a case with a binary search that subtracts. On Linux that goes wrong when values are more
+    than 2^31 apart, and such a case never matches. The Windows server is built by another compiler, which compares the
+    values instead, so it finds them all. Keep the ones the server finds, as (value, address)."""
+    values = [v - (1 << 32) if v >> 31 else v for v in table[2::2]]
+    for i, value in enumerate(values):
+        low, high = 0, len(values) - 1
+        while low <= high:
+            mid = (low + high) // 2
+            diff = values[mid] - value
+            if not windows:
+                diff = (diff + (1 << 31)) % (1 << 32) - (1 << 31)
+            if diff == 0:
+                if mid == i:
+                    yield table[2 + i * 2], table[3 + i * 2]
+                break
+            low, high = (mid + 1, high) if diff < 0 else (low, mid - 1)
 
 
 def hooked_functions(amx, funcs):
@@ -286,6 +327,10 @@ def analyse(amx):
         why = next(filter(None, (blocker(amx, name, args) for _, name, args in body)), None)
         if start in rewritten:
             why = "rewritten at startup"
+        if why is None and takes_register(body):
+            why = "takes a value in a register"
+        if why is None and changes_arguments(body):
+            why = "changes its number of arguments"
         if why is None and calls[start] - starts:
             why = "call into the middle of a function"
         if why:
@@ -299,6 +344,8 @@ def analyse(amx):
     # Compiled code can call into bytecode, except where the call can't come back in one go.
     direct = {f: "return address used by" for f, body in funcs if uses_return_address(body)}
     direct |= {f: "caller skipped by" for f, body in funcs if skips_caller(body)}
+    direct |= {f: "register read by" for f, body in funcs if takes_register(body)}
+    direct |= {f: "arguments changed by" for f, body in funcs if changes_arguments(body)}
     direct |= {f: "placeholder" for f, body in funcs if always_fails(body)}
     hooked = hooked_functions(amx, funcs)
     direct |= {f: "hooked function" for f, _ in funcs if f in hooked}
@@ -307,7 +354,7 @@ def analyse(amx):
         if f not in reason and hit is not None:
             reason[f] = f"{direct[hit]} {hit:#x}"
     pausing = {f for f, body in funcs if any(
-        name in ("sysreq.c", "sysreq.n") and YIELDS.match(amx.natives[args[0]][0]) or name == "halt" and args[0] == 12
+        name in ("sysreq.c", "sysreq.n") and YIELDS.match(amx.natives[args[0]][0]) or name == "halt" and args[0] in (0, 12)
         for _, name, args in body)}
     if not stub_place(ins, funcs, size, reason):
         pausing |= set(reason)
@@ -326,6 +373,7 @@ def analyse(amx):
 def main():
     src, dst = sys.argv[1:3]
     inline = "--no-inline-floats" not in sys.argv
+    windows = "--windows" in sys.argv
     amx = Amx(src)
     ins, funcs, tables, stubs, starts, size, calls, reason = analyse(amx)
     out = ['#include "runtime.h"']
@@ -362,7 +410,7 @@ def main():
     for a in sorted(starts - set(stubs) - {f for f, _ in funcs}):
         w(f"Regs f{a:x}(ucell stk) {{ fail(13u,{a}u,M(stk-4)); }}")
     for a, (var, t) in stubs.items():
-        cases = "".join(f"case {t[i]}u: return f{t[i + 1]:x}(stk);" for i in range(2, len(t), 2))
+        cases = "".join(f"case {v}u: return f{to:x}(stk);" for v, to in cases_found(t, windows))
         w(f"Regs f{a:x}(ucell stk) {{ {guard(a)}switch(M({var}u)) {{ {cases} default: return f{t[1]:x}(stk); }} }}")
     # Large scripts: spread functions over several files (out.1.cpp, ...) by size, to compile in parallel.
     parts = max(1, len(ins) // 25000)
@@ -386,6 +434,9 @@ def main():
             elif name == "switch":
                 t = tables[args[0]]
                 targets.update(t[1::2])
+        # Taking more off the stack than was put on it only happens in hand-written code.
+        locals_size = sum(-args[0] % (1 << 32) if args[0] >> 31 else 0 for _, name, args in body if name == "stack") + \
+            4 * sum(len(args) if re.match(r"push\d", name) else 1 for _, name, args in body if name.startswith("push"))
         # When every path returns, pawncc leaves an unreachable jump to the end of the function.
         dead = {t for t in targets - here if t == start + size[start]}
         if targets - here - dead:
@@ -421,10 +472,12 @@ def main():
                 w(f"if({COND[name]}) goto L{args[0]:x};")
             elif name == "switch":
                 t = tables[args[0]]
-                cases = "".join(f"case {t[i]}u: goto L{t[i + 1]:x};" for i in range(2, len(t), 2))
+                cases = "".join(f"case {v}u: goto L{to:x};" for v, to in cases_found(t, windows))
                 w(f"switch(pri) {{ {cases} default: goto L{t[1]:x}; }}")
             elif name == "stack":
-                w(f"alt=stk; stk+={x};" + (f" STKCHK({a}u);" if args[0] >> 31 else ""))
+                w(f"alt=stk; stk+={x};" + (f" STKCHK({a}u);" if args[0] >> 31 else f" STKLOW({a}u);" if args[0] > locals_size else ""))
+            elif name == "heap" and args[0] >> 31:
+                w(CODE[name].format(x, at=f"{a}u") + f" HEAPLOW({a}u);")
             elif name == "lctrl":  # unknown numbers do nothing, like in the interpreter
                 w({0: f"pri={amx.cod}u;", 1: f"pri={amx.dat}u;", 2: "pri=HEA;", 3: "pri=IMG.stack_top;",
                    4: "pri=stk;", 5: "pri=frm;", 9: "pri=flags();"}.get(args[0], ""))

@@ -114,7 +114,7 @@ int main() {
 		if (!n->fn) { fprintf(stderr, "missing native %s\n", n->name); return 1; }
 	}
 	for (const PublicDef *p = PUBLICS; p->name; p++) g_publics[p->name] = p->fn;
-	D = (unsigned char *)calloc(1, IMG.stack_top + 4);
+	D = (unsigned char *)calloc(1, IMG.stack_top + 8);
 	memcpy(D, IMG.data, IMG.data_size);
 	HEA = IMG.heap_start;
 	SHELL.data = D;

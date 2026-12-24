@@ -76,6 +76,8 @@ ucell flags(); // control register 9
 #define POP(r) do { r = M(stk); stk += 4; } while (0)
 // Same checks as amx_Exec: stack/heap collision (3) and wild addresses (5). "at" is the address of the instruction.
 #define STKCHK(at) do { if (__builtin_expect((cell)HEA + 64 > (cell)stk, 0)) fail(3, at, frm); } while (0)
+#define STKLOW(at) do { if (__builtin_expect((cell)stk > (cell)IMG.stack_top, 0)) fail(7, at, frm); } while (0)
+#define HEAPLOW(at) do { if (__builtin_expect((cell)HEA < (cell)IMG.heap_start, 0)) fail(8, at, frm); } while (0)
 #define CHK(a, at) do { if (__builtin_expect(((a) >= HEA && (a) < stk) || (a) >= IMG.stack_top, 0)) fail(5, at, frm); } while (0)
 #define BOUNDS(max, at) do { if (__builtin_expect(pri > (max), 0)) bad_index(at, frm, pri); } while (0)
 
@@ -88,10 +90,11 @@ static inline ucell loadb(ucell a, ucell n) {
 static inline void storeb(ucell a, ucell v, ucell n) {
 	if (n == 1) D[a] = (unsigned char)v; else if (n == 2) *(unsigned short *)(D + a) = (unsigned short)v; else M(a) = v;
 }
-static inline void sdiv(ucell num, ucell den, ucell &q, ucell &r, ucell at, ucell frm) { // rounds down, like Pawn
+static inline void sdiv(ucell num, ucell den, ucell &q, ucell &r, ucell at, ucell frm, bool plain) { // rounds down, like Pawn
 	if (!den) fail(11, at, frm);
 	if (den == ~0u) { q = 0u - num; r = 0; return; }
-	cell n = (cell)num, d = (cell)den, a = n / d, b = n % d;
+	// For "sdiv", which only hand-written code uses, the interpreter takes the remainder of the result instead.
+	cell n = (cell)num, d = (cell)den, a = n / d, b = plain ? a % d : n % d;
 	if (b && (b ^ d) < 0) { a--; b += d; }
 	q = (ucell)a; r = (ucell)b;
 }
@@ -99,10 +102,13 @@ static inline void udiv(ucell num, ucell den, ucell &q, ucell &r, ucell at, ucel
 	if (!den) fail(11, at, frm);
 	q = num / den; r = num % den;
 }
-static inline void range(ucell a, ucell n, ucell at, ucell frm) { if (a > IMG.stack_top || n > IMG.stack_top - a) fail(5, at, frm); }
-static inline void movs(ucell to, ucell from, ucell n, ucell at, ucell frm) { range(to, n, at, frm); range(from, n, at, frm); memmove(D + to, D + from, n); }
-static inline ucell cmps(ucell a, ucell b, ucell n, ucell at, ucell frm) { range(a, n, at, frm); range(b, n, at, frm); return (ucell)memcmp(D + a, D + b, n); }
-static inline void fill(ucell a, ucell v, ucell n, ucell at, ucell frm) { range(a, n, at, frm); for (; n >= 4; n -= 4, a += 4) M(a) = v; }
+static inline void range(ucell a, ucell n, ucell stk, ucell at, ucell frm) {
+	const ucell end = a + n;
+	if (__builtin_expect((a >= HEA && a < stk) || a >= IMG.stack_top || (end > HEA && end < stk) || end > IMG.stack_top, 0)) fail(5, at, frm);
+}
+static inline void movs(ucell to, ucell from, ucell n, ucell stk, ucell at, ucell frm) { range(to, n, stk, at, frm); range(from, n, stk, at, frm); memmove(D + to, D + from, n); }
+static inline ucell cmps(ucell a, ucell b, ucell n, ucell stk, ucell at, ucell frm) { range(a, n, stk, at, frm); range(b, n, stk, at, frm); return (ucell)memcmp(D + a, D + b, n); }
+static inline void fill(ucell a, ucell v, ucell n, ucell stk, ucell at, ucell frm) { range(a, n, stk, at, frm); for (; n >= 4; n -= 4, a += 4) M(a) = v; }
 // Like amx_Exec, keep our own heap pointer: PawnPlus can leave a meaningless one in the AMX struct.
 static inline ucell sysreq(int idx, ucell stk, ucell frm, ucell at, ucell next) {
 	const ucell hea = HEA;
