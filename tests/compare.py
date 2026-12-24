@@ -6,6 +6,7 @@
 
 The server is copied to the work folder and only listens on 127.0.0.1.
 """
+import difflib
 import json
 import os
 import shutil
@@ -112,6 +113,7 @@ def compare(server, work, loader):
             bad += not ok
             print(f"{name}, {label}: {'same output, ' + str(len(expected)) + ' lines' if ok else 'FAILED'}", flush=True)
             if not ok:
+                print("\n".join(difflib.unified_diff(expected, own_lines(text, start, end), "Pawn", "compiled", n=0, lineterm="")))
                 print(text[-3000:])
     return bad
 
