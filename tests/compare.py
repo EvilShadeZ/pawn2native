@@ -21,7 +21,7 @@ EXT = ".dll" if WINDOWS else ".so"
 TESTS = {"test": ("hello from pawn", "before bad index"), "tricks": ("tricks start", "tricks end"),
          "rewrite": ("rewrite start", "before bad index"), "server": ("server start", "before bad index"),
          "errors": ("Bounds", "ERRORS done 1"),
-         "changes": ("changes start", "changes end")}
+         "opcodes": ("opcodes start", "opcodes end"), "changes": ("changes start", "changes end")}
 
 
 def build(server, work, target):
