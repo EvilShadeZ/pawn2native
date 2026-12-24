@@ -69,7 +69,7 @@ def serve(server, work, name, end, loader=None, compiled=None):
             p.kill()
         p.wait()
     if crashed is not None:
-        print(f"  the server stopped by itself, code {crashed}")
+        print(f"  the server stopped by itself, code {crashed}\n" + (run / "output.txt").read_text(errors="replace")[-1500:])
     return log.read_text(errors="replace") if log.exists() else text
 
 
