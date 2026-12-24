@@ -96,9 +96,10 @@ FLOAT_INLINE = {
 }
 
 
-# Natives that pause the script and resume it later through the interpreter (PawnPlus tasks/threads).
-# Functions that can reach one keep running as bytecode.
-YIELDS = re.compile(r"^(task_(wait|await|yield|detach|bind|config)|wait_|thread_|amx_(fork|commit|end|parallel|try|yield))")
+# Natives that pause the script and resume it later through the interpreter: those that call amx_Sleep in PawnPlus.
+# Functions that can reach one keep running as bytecode. One that is missing here is reported when it pauses.
+YIELDS = re.compile(r"^(task_(wait|detach|detach_bound)|wait_(ms|ticks)|thread_(attach|detach|fix|sync)|debug_symbol_call(_list)?|"
+                    r"amx_(alloc|commit|fork|fork_end|free|parallel_begin|parallel_end|tailcall))$")
 
 
 class Amx:
