@@ -32,7 +32,7 @@ With `--embed`, the script is packed into the `.so` as well. The server can then
 ## Needs
 
 - Python 3.8+.
-- For Linux servers: g++ and the 32-bit C++ runtime (`libstdc++6:i386`). g++-multilib isn't needed.
+- For Linux servers: g++ and the 32-bit C++ runtime (`libstdc++6:i386`, on Arch `lib32-gcc-libs`). g++-multilib isn't needed.
 - For Windows servers: 32-bit MinGW g++. On Ubuntu and Debian that is the package `g++-mingw-w64-i686`.
 - Only to build the Linux loader yourself: the open.mp SDK (`--sdk` or `$SDK`) and a folder with `amx/amx.h` (`--amx-headers` or `$AMXH`).
   A SampSharp checkout next to this folder is found by itself.

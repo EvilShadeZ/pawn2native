@@ -29,7 +29,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SRC = HERE / "src"
-LIBS = Path("/usr/lib/i386-linux-gnu")
+LIBS = next((p for p in map(Path, ("/usr/lib/i386-linux-gnu", "/usr/lib32")) if (p / "libstdc++.so.6").exists()),
+            Path("/usr/lib/i386-linux-gnu"))  # Debian/Ubuntu, Arch
 FLAGS = "-m32 -O2 -fno-strict-aliasing -fno-stack-protector -msse2 -mfpmath=sse -mstackrealign -DPLUGIN".split()
 LINUX_FLAGS = FLAGS + ["-fPIC", "-fvisibility=hidden"]
 FREESTANDING = "-ffreestanding -fno-exceptions -fno-rtti".split()
