@@ -127,7 +127,7 @@ def component(source, out, work, sdk, amxh):
     (work / "shim/gnu/stubs-32.h").touch()
     version = run("g++", "-dumpversion").strip()
     includes = [work / "shim", f"/usr/include/x86_64-linux-gnu/c++/{version}", "/usr/include/x86_64-linux-gnu"]
-    system = [amxh, sdk / "include", sdk / "lib/glm", sdk / "lib/robin-hood-hashing/src/include",
+    system = [amxh, amxh / "linux", sdk / "include", sdk / "lib/glm", sdk / "lib/robin-hood-hashing/src/include",
               sdk / "lib/span-lite/include", sdk / "lib/string-view-lite/include"]
     obj = work / (source.stem + ".o")
     run("g++", *LINUX_FLAGS, "-std=c++17", "-w", "-DHAVE_STDINT_H",
