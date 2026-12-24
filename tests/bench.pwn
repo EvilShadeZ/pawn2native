@@ -73,6 +73,12 @@ forward Empty(value);
 public Empty(value) return value;
 Callbacks() for (new i; i < 1000; i++) gSink += CallLocalFunction("Empty", "i", i);
 
+// The same, with a callback that does a little: a loop over 10 array cells.
+new gList[50];
+forward Small(value);
+public Small(value) { new sum; for (new i; i < 10; i++) sum += gList[(value + i) % 50]; return sum; }
+SmallCallbacks() for (new i; i < 1000; i++) gSink += CallLocalFunction("Small", "i", i);
+
 #define RUN(%0) { new best = cellmax; for (new t; t < 3; t++) { new n, s = GetTickCount(), e; do { for (new k; k < 20; k++) %0(); n += 20; e = GetTickCount() - s; } while (e < 150); new ns = floatround(float(e) * 1000000.0 / float(n)); if (ns < best) best = ns; } printf("BENCH %s %d", #%0, best); }
 
 main() {}
@@ -89,6 +95,7 @@ public OnGameModeInit()
 	RUN(Natives)
 	RUN(Formatting)
 	RUN(Callbacks)
+	RUN(SmallCallbacks)
 	printf("BENCH done %d", gSink != 0);
 	return 1;
 }
