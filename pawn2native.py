@@ -164,7 +164,7 @@ def script(a, tmp):
     if not keyfile.exists() or keyfile.read_text() != key.hexdigest():
         for f in [*work.glob("gen*"), keyfile]:
             f.unlink(missing_ok=True)
-        extra = ["--no-inline-floats"] if a.no_inline_floats else []
+        extra = ["--no-inline-floats"] * a.no_inline_floats + ["--windows"] * windows
         print(run(sys.executable, "-B", SRC / "amx2cpp.py", a.amx, work / "gen.cpp", *extra), end="")
         sources = sorted(work.glob("gen*.cpp"), key=lambda f: -f.stat().st_size)
         print(f"compiling {len(sources)} parts...", flush=True)

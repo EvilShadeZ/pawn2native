@@ -188,6 +188,7 @@ Pick(n)
 	}
 	return 0;
 }
+// The Linux server doesn't find the last two, the Windows server does.
 FarApart(n)
 {
 	switch (n)

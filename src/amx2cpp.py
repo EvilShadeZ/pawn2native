@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Proof of concept: translate a compiled Pawn .amx (file version 8, 32-bit cells) to C++.
 
-Usage: python3 amx2cpp.py in.amx out.cpp [--no-inline-floats]
+Usage: python3 amx2cpp.py in.amx out.cpp [--no-inline-floats] [--windows]
 
 Every Pawn function becomes one C++ function. Globals, stack and heap stay in one
 AMX-style memory block (D), so all addresses mean the same as in the interpreter.
@@ -226,15 +226,18 @@ def changes_arguments(body):
     return any(args[:1] == [8] and name in ("stor.s.pri", "stor.s.alt", "inc.s", "dec.s", "zero.s", "const.s") for _, name, args in body)
 
 
-def cases_found(table):
-    """The interpreter looks for a case with a binary search that subtracts, which goes wrong when values are more than
-    2^31 apart: such a case never matches. Keep the ones it finds, as (value, address)."""
+def cases_found(table, windows):
+    """The interpreter looks for a case with a binary search that subtracts. On Linux that goes wrong when values are more
+    than 2^31 apart, and such a case never matches. The Windows server is built by another compiler, which compares the
+    values instead, so it finds them all. Keep the ones the server finds, as (value, address)."""
     values = [v - (1 << 32) if v >> 31 else v for v in table[2::2]]
     for i, value in enumerate(values):
         low, high = 0, len(values) - 1
         while low <= high:
             mid = (low + high) // 2
-            diff = (values[mid] - value + (1 << 31)) % (1 << 32) - (1 << 31)
+            diff = values[mid] - value
+            if not windows:
+                diff = (diff + (1 << 31)) % (1 << 32) - (1 << 31)
             if diff == 0:
                 if mid == i:
                     yield table[2 + i * 2], table[3 + i * 2]
@@ -370,6 +373,7 @@ def analyse(amx):
 def main():
     src, dst = sys.argv[1:3]
     inline = "--no-inline-floats" not in sys.argv
+    windows = "--windows" in sys.argv
     amx = Amx(src)
     ins, funcs, tables, stubs, starts, size, calls, reason = analyse(amx)
     out = ['#include "runtime.h"']
@@ -406,7 +410,7 @@ def main():
     for a in sorted(starts - set(stubs) - {f for f, _ in funcs}):
         w(f"Regs f{a:x}(ucell stk) {{ fail(13u,{a}u,M(stk-4)); }}")
     for a, (var, t) in stubs.items():
-        cases = "".join(f"case {v}u: return f{to:x}(stk);" for v, to in cases_found(t))
+        cases = "".join(f"case {v}u: return f{to:x}(stk);" for v, to in cases_found(t, windows))
         w(f"Regs f{a:x}(ucell stk) {{ {guard(a)}switch(M({var}u)) {{ {cases} default: return f{t[1]:x}(stk); }} }}")
     # Large scripts: spread functions over several files (out.1.cpp, ...) by size, to compile in parallel.
     parts = max(1, len(ins) // 25000)
@@ -468,7 +472,7 @@ def main():
                 w(f"if({COND[name]}) goto L{args[0]:x};")
             elif name == "switch":
                 t = tables[args[0]]
-                cases = "".join(f"case {v}u: goto L{to:x};" for v, to in cases_found(t))
+                cases = "".join(f"case {v}u: goto L{to:x};" for v, to in cases_found(t, windows))
                 w(f"switch(pri) {{ {cases} default: goto L{t[1]:x}; }}")
             elif name == "stack":
                 w(f"alt=stk; stk+={x};" + (f" STKCHK({a}u);" if args[0] >> 31 else f" STKLOW({a}u);" if args[0] > locals_size else ""))
