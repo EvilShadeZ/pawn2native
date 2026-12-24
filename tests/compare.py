@@ -34,9 +34,15 @@ def build(server, work, target):
             sys.exit(r.stdout)
         if name not in ("empty", "changed"):
             ext = ".dll" if target == "windows" else ".so"
-            for embed in (False, True):
-                subprocess.run([sys.executable, "-B", str(HERE.parent / "pawn2native.py"), str(work / f"{name}.amx"), "--target", target,
-                                "-o", str(work / ("embed" if embed else "plain") / (name + ext))] + ["--embed"] * embed, check=True)
+            # Both at the same time, they must not get in each other's way.
+            running = [subprocess.Popen([sys.executable, "-B", str(HERE.parent / "pawn2native.py"), str(work / f"{name}.amx"), "--target", target,
+                                         "-o", str(work / label / (name + ext))] + ["--embed"] * (label == "embed"),
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for label in ("plain", "embed")]
+            for p in running:
+                out = p.communicate()[0]
+                print(out, end="", flush=True)
+                if p.returncode:
+                    sys.exit(f"{name}: the build failed")
 
 
 def serve(server, work, name, end, loader=None, compiled=None, amx=None, age=0):

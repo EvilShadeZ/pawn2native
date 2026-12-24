@@ -148,7 +148,9 @@ def script(a, tmp):
     if folder.name in ("gamemodes", "filterscripts"):
         folder = folder.parent / "scripts"
     out = a.output or folder / f"{name}{'.dll' if windows else '.so'}"
-    work = a.work or tmp / f"scripts-{a.target}" / name
+    # Builds that differ in more than the script's contents can run at the same time, so they don't share a folder.
+    unique = zlib.crc32(repr((str(a.amx.resolve()), a.embed)).encode())
+    work = a.work or tmp / f"scripts-{a.target}" / f"{name}-{unique:08x}"
     work.mkdir(parents=True, exist_ok=True)
     # The loader compares this with the .amx the server loads. Debug information after the script doesn't count.
     raw = a.amx.read_bytes()
