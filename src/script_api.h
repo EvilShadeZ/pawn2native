@@ -3,6 +3,7 @@
 enum { PAWN2NATIVE_API = 3 };
 typedef void (*LogFn)(const char *, ...);
 typedef int (*ExecFn)(void *amx, int *result, int index); // amx_Exec
+typedef void (*StartFn)(const void *code); // optional export "pawn2native_start", see plugin.cpp
 struct CompiledScriptApi {
 	int version;
 	const char *name;

@@ -206,3 +206,7 @@ main()
 	crash(16);
 	print("NOT REACHED EITHER");
 }
+
+// sscanf adds this one. It must not be taken for YSI, which can't be embedded.
+forward @CO_SSCANF();
+public @CO_SSCANF() return 1;

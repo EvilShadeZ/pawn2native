@@ -96,9 +96,10 @@ FLOAT_INLINE = {
 }
 
 
-# Natives that pause the script and resume it later through the interpreter (PawnPlus tasks/threads).
-# Functions that can reach one keep running as bytecode.
-YIELDS = re.compile(r"^(task_(wait|await|yield|detach|bind|config)|wait_|thread_|amx_(fork|commit|end|parallel|try|yield))")
+# Natives that pause the script and resume it later through the interpreter: those that call amx_Sleep in PawnPlus.
+# Functions that can reach one keep running as bytecode. One that is missing here is reported when it pauses.
+YIELDS = re.compile(r"^(task_(wait|detach|detach_bound)|wait_(ms|ticks)|thread_(attach|detach|fix|sync)|debug_symbol_call(_list)?|"
+                    r"amx_(alloc|commit|fork|fork_end|free|parallel_begin|parallel_end|tailcall))$")
 
 
 class Amx:
@@ -174,10 +175,22 @@ def blocker(amx, name, args):
 REWRITTEN = {"UnsafeUnrelocateOpcode"}
 
 
+def rewrites_itself(amx):
+    """YSI rewrites parts of the script while it starts (hooks, inline functions, ...). Then compiled code only takes over
+    after that, and functions that were changed stay in Pawn. "@CO_" callbacks are the ones that do it. sscanf has one too, but doesn't rewrite anything."""
+    return any(name.startswith("@CO_") and name != "@CO_SSCANF" for name, _ in amx.publics)
+
+
 def uses_return_address(body):
     """Can read or change its return address, such as addressof in amx_assembly: the caller has to be real bytecode."""
     return any(4 in args and ".s" in name and name != "const.s" or name == "const.s" and args[0] == 4
                or name in ("addr.pri", "addr.alt", "push.adr") and args[0] in (0, 4) for _, name, args in body)
+
+
+def skips_caller(body):
+    """Restores its caller's frame itself, so its "retn" returns from the caller too (y_remote in YSI)."""
+    return any(name == "sctrl" and args[0] == 5 for _, name, args in body) and \
+        any(name in ("load.s.pri", "load.s.alt") and args[0] == 0 for _, name, args in body)
 
 
 def always_fails(body):
@@ -248,6 +261,10 @@ def analyse(amx):
             break
         if name == "load.pri" and ins[i + 1][1] == "switch":
             stubs[addr] = (args[0], tables[ins[i + 1][2][0]])
+    # States without a version of the function lead to a "halt 13" (invalid state) at the start of the script.
+    invalid = {a for a, name, args in ins[:next((i for i, v in enumerate(ins) if v[1] == "proc"), 0)]
+               if name == "halt" and args[0] == 13}
+    starts |= invalid & {t for _, table in stubs.values() for t in table[1::2]}
     calls, reason = {}, {}
     for a, (_, t) in stubs.items():
         if set(t[1::2]) - starts:
@@ -268,6 +285,7 @@ def analyse(amx):
             reason[start] = why
     # Compiled code can call into bytecode, except where the call can't come back in one go.
     direct = {f: "return address used by" for f, body in funcs if uses_return_address(body)}
+    direct |= {f: "caller skipped by" for f, body in funcs if skips_caller(body)}
     direct |= {f: "placeholder" for f, body in funcs if always_fails(body)}
     for f, cs in calls.items():
         hit = next((c for c in cs if c in direct), None)
@@ -317,9 +335,17 @@ def main():
     for a in sorted(starts):
         w(f"Regs f{a:x}(ucell stk);")
 
+    late = rewrites_itself(amx)
+    number = {a: i for i, a in enumerate(sorted(starts))}
+
+    def guard(a):
+        return f"if(__builtin_expect(CHANGED[{number[a]}],0)) return interpret({a}u,stk); " if late else ""
+    w(f"extern const bool LATE = {int(late)};\nunsigned char CHANGED[{len(starts) if late else 1}];")
+    for a in sorted(starts - set(stubs) - {f for f, _ in funcs}):
+        w(f"Regs f{a:x}(ucell stk) {{ fail(13u,{a}u,M(stk-4)); }}")
     for a, (var, t) in stubs.items():
         cases = "".join(f"case {t[i]}u: return f{t[i + 1]:x}(stk);" for i in range(2, len(t), 2))
-        w(f"Regs f{a:x}(ucell stk) {{ switch(M({var}u)) {{ {cases} default: return f{t[1]:x}(stk); }} }}")
+        w(f"Regs f{a:x}(ucell stk) {{ {guard(a)}switch(M({var}u)) {{ {cases} default: return f{t[1]:x}(stk); }} }}")
     # Large scripts: spread functions over several files (out.1.cpp, ...) by size, to compile in parallel.
     parts = max(1, len(ins) // 25000)
     decls = ['#include "runtime.h"'] + [f"Regs f{a:x}(ucell stk);" for a in sorted(starts)]
@@ -346,7 +372,7 @@ def main():
         dead = {t for t in targets - here if t == start + size[start]}
         if targets - here - dead:
             sys.exit(f"jump out of function {start:#x}")
-        w(f"Regs f{start:x}(ucell stk) {{ ucell pri=0, alt=0, frm; stk-=4; frm=stk; STKCHK({boundary(body, start, start + room)}u);")
+        w(f"Regs f{start:x}(ucell stk) {{ {guard(start)}ucell pri=0, alt=0, frm; stk-=4; frm=stk; STKCHK({boundary(body, start, start + room)}u);")
         prev = None
         for a, name, args in body:
             if a in targets:

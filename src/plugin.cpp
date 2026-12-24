@@ -24,6 +24,7 @@ static ucell g_base, g_frame[3], *g_patched, g_original[2]; // see hand_over
 static ucell g_heap, g_alt; // what a Pawn function left behind when it returned to compiled code
 int pawn2native_attach(void *amx, ExecFn exec, LogFn log);
 bool pawn2native_detach(void *amx);
+static void take_over();
 static AmxCallback g_previous;
 enum : ucell { MAGIC = 0x40000000, RETURN = 0x7F000000, FAILED };
 
@@ -171,14 +172,41 @@ int pawn2native_attach(void *script, ExecFn exec, LogFn log) {
 	}
 	SHELL = amx; D = data;
 	NATIVE_TABLE = (NativeDef *)(amx->base + h[6]);
-	unsigned char *code = g_code = amx->base + h[0];
+	g_code = amx->base + h[0];
 	g_patched = nullptr;
+	if (LATE) log("[pawn2native] " SCRIPT_NAME ": rewrites itself while it starts, compiled code takes over after that");
+	else take_over();
+	return 1;
+}
+// For scripts that rewrite themselves: called once they have started, with a copy of the code from before that.
+extern "C" EXPORT void pawn2native_start(const void *before) {
+	if (!LATE || !SHELL) return;
+	const ucell *now = (const ucell *)g_code, *old = (const ucell *)before;
+	int changed = 0;
+	for (int i = 0; i < ENTRY_COUNT; i++) {
+		const ucell end = i + 1 < ENTRY_COUNT ? ENTRIES[i + 1].addr : IMG.code_size;
+		CHANGED[i] = 0;
+		for (ucell a = ENTRIES[i].addr / 4; a < end / 4; a++) if (now[a] != old[a]) CHANGED[i] = 1;
+		changed += CHANGED[i];
+		const ucell stubs[] = { IMG.back_at, IMG.fail_at };
+		for (ucell stub : stubs)
+			if (CHANGED[i] && stub >= ENTRIES[i].addr && stub < end) {
+				logprintf("[pawn2native] " SCRIPT_NAME ": rewrote a function that is needed to connect compiled code, everything stays in Pawn");
+				return;
+			}
+	}
+	logprintf("[pawn2native] " SCRIPT_NAME ": %d functions were rewritten and stay in Pawn", changed);
+	take_over();
+}
+static void take_over() {
+	AMX *amx = SHELL;
+	unsigned char *code = g_code;
 	// amx_Init may have rewritten opcodes to handler addresses, so copy them from existing code
 	ucell proc = *(ucell *)(code + IMG.proc_at);
 	ucell sysreq_c = *(ucell *)(code + IMG.sysreq_at), retn = *(ucell *)(code + IMG.retn_at);
 	int done = 0, callbacks = 0, left = 0;
 	for (int i = 0; i < ENTRY_COUNT; i++) {
-		if (!ENTRIES[i].fn) { left++; continue; }
+		if (!ENTRIES[i].fn || (LATE && CHANGED[i])) { left++; continue; }
 		ucell *c = (ucell *)(code + ENTRIES[i].addr);
 		*c++ = proc; *c++ = sysreq_c; *c++ = MAGIC + i;
 		if (IMG.sysreq_n) *c++ = 0;
@@ -203,5 +231,4 @@ int pawn2native_attach(void *script, ExecFn exec, LogFn log) {
 	g_previous = amx->callback;
 	amx->callback = callback;
 	logprintf("[pawn2native] " SCRIPT_NAME ": compiled code active: %d functions (%d callbacks), %d left in Pawn", done, callbacks, left);
-	return 1;
 }

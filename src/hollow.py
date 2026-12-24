@@ -9,7 +9,7 @@ Also used to pack the script into the component. Does not change the input.
 import struct
 import sys
 
-from amx2cpp import Amx, analyse, moves_heap, redirect_size
+from amx2cpp import Amx, analyse, moves_heap, redirect_size, rewrites_itself
 
 HALT, NOP, ERROR = 120, 134, 26
 
@@ -33,6 +33,8 @@ def compact(cells):
 def main():
     src, dst = sys.argv[1:3]
     amx = Amx(src)
+    if rewrites_itself(amx):
+        sys.exit("--embed does not work with YSI: it reads and rewrites the Pawn code while the script starts. Build without it")
     ins, funcs, _, _, _, size, calls, reason = analyse(amx)
     keep = set(reason)
     names = {a: n for n, a in amx.publics}
