@@ -45,8 +45,8 @@ def build(server, work, target):
                     sys.exit(f"{name}: the build failed")
 
 
-def serve(server, work, name, end, loader=None, compiled=None, amx=None, age=0):
-    run = work / "server"
+def serve(server, work, name, end, loader=None, compiled=None, amx=None, age=0, folder="server", port=17794):
+    run = work / folder
     shutil.rmtree(run, ignore_errors=True)
     shutil.copytree(server, run, ignore=shutil.ignore_patterns("qawno", "*-loader.*", "scripts", "filterscripts", "gamemodes", "plugins"))
     for folder in ("gamemodes", "scripts"):
@@ -61,7 +61,7 @@ def serve(server, work, name, end, loader=None, compiled=None, amx=None, age=0):
         shutil.copy(compiled, run / "scripts")
     (run / "config.json").write_text(json.dumps({
         "announce": False, "name": "test", "rcon": {"enable": False, "password": "local_test_only"},
-        "network": {"bind": "127.0.0.1", "port": 17794, "use_lan_mode": True},
+        "max_bots": 10, "network": {"bind": "127.0.0.1", "port": port, "use_lan_mode": True},
         "logging": {"enable": True, "file": "log.txt", "use_prefix": False, "use_timestamp": False},
         "pawn": {"main_scripts": [f"{name} 1"], "side_scripts": [], "legacy_plugins": []}}))
     log = run / "log.txt"
