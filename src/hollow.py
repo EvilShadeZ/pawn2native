@@ -4,7 +4,7 @@
 Usage: python3 hollow.py in.amx out.amx
 Data, publics and natives stay. Every wiped function stops the script with error 26 if the
 interpreter ever runs it. Functions the component leaves interpreted stay.
-Also used to pack the script into the component. Does not change the input. A component built from in.amx accepts out.amx.
+Also used to pack the script into the component. Does not change the input.
 """
 import struct
 import sys

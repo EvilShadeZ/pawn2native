@@ -25,8 +25,10 @@ the compiled version takes over its code.
 With `--embed`, the script is packed into the `.so` as well. The server can then load an empty script
 (`empty.pwn`) instead of the real `.amx`. Only one script can use `--embed`.
 
-- A compiled script ignores an `.amx` it wasn't built from, which then runs as normal Pawn. The log says so.
-  With `--embed` and an empty script there is nothing to compare, so remember to rebuild.
+- To try changes quickly, just compile the Pawn script and restart. A changed `.amx` runs as normal Pawn until you run
+  `pawn2native.py` again, and the log says so.
+- With `--embed` and an empty script, the loader looks for the `.amx` with the same name in `gamemodes` and `filterscripts`.
+  If it is newer than the compiled script and different, it runs that one instead.
 - To stop using a compiled script, move its file out of the folder and restart.
 
 ## Needs

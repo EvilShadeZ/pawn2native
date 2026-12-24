@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <map>
 #include <string>
 #include <vector>
 #include "script_api.h"
@@ -68,6 +70,7 @@ static bool makeWritable(void *code) {
 }
 #endif
 
+typedef std::filesystem::file_time_type FileTime;
 struct Loaded {
 	const CompiledScriptApi *api;
 	bool attached;
@@ -84,11 +87,43 @@ static void logLine(const char *format, ...) {
 	g_core->printLn("%s", line);
 }
 
-// When the server initialises an empty script ("main() {}"), give it a script packed with --embed instead.
-// This happens before natives are registered, so everything after it sees a normal script.
+static unsigned checksum(const void *data, size_t size) { // CRC-32, the same as Python's zlib.crc32
+	static unsigned table[256];
+	if (!table[1])
+		for (unsigned i = 0; i < 256; i++) {
+			unsigned c = i;
+			for (int bit = 0; bit < 8; bit++) c = c >> 1 ^ (c & 1 ? 0xEDB88320u : 0);
+			table[i] = c;
+		}
+	unsigned crc = ~0u;
+	for (const unsigned char *p = (const unsigned char *)data, *end = p + size; p < end; p++) crc = table[(crc ^ *p) & 255] ^ crc >> 8;
+	return ~crc;
+}
+
+// The whole script file, or nothing if it isn't a complete .amx.
+static std::vector<int> readScript(const std::string &path) {
+	std::vector<int> script;
+	if (FILE *f = fopen(path.c_str(), "rb")) {
+		int h[15]; // the header, see initHook
+		if (fread(h, 1, 60, f) == 60 && (h[1] & 0xFFFF) == 0xF1E0 && h[0] >= 60 && h[6] >= h[0]) {
+			script.resize((h[0] + 3) / 4);
+			rewind(f);
+			if (fread(script.data(), 1, h[0], f) != (size_t)h[0]) script.clear();
+		}
+		fclose(f);
+	}
+	return script;
+}
+
+// Every script passes here when the server initialises it, still exactly as in its file. Its checksum tells later
+// whether a compiled script belongs to it. An empty script ("main() {}") is replaced by the one packed with --embed,
+// or by that script's .amx if that is newer. This happens before natives are registered, so everything after it
+// sees a normal script.
 typedef int (*AmxInit)(AMX *amx, void *program);
-static bool g_replaced; // one empty script at a time
+static std::map<AMX *, unsigned> g_checksums;
+static AMX *g_replaced; // one empty script at a time
 static const CompiledScriptApi *g_packed;
+static FileTime g_packedTime; // of the file when it was loaded
 static unsigned char *g_init, g_saved[5];
 static int initHook(AMX *amx, void *program);
 static void patchInit(bool on) {
@@ -98,20 +133,42 @@ static void patchInit(bool on) {
 		memcpy(g_init + 1, &distance, 4);
 	} else memcpy(g_init, g_saved, 5);
 }
+// The .amx the packed script was built from, if it is still there and was changed later.
+static std::vector<int> newerScript() {
+	for (const char *folder : { "gamemodes/", "filterscripts/" }) {
+		const std::string path = folder + std::string(g_packed->name) + ".amx";
+		std::error_code error;
+		FileTime time = std::filesystem::last_write_time(path, error);
+		if (error) continue;
+		std::vector<int> script = readScript(path);
+		if (script.empty() || checksum(script.data(), script[0]) == g_packed->source) return {};
+		if (time > g_packedTime) {
+			logLine("[pawn2native] %s is newer than the compiled script and runs as normal Pawn. Compile it with pawn2native.py", path.c_str());
+			return script;
+		}
+		logLine("[pawn2native] %s is different but older than the compiled script, using the compiled one", path.c_str());
+		return {};
+	}
+	return {};
+}
 static int initHook(AMX *amx, void *program) {
 	const int *h = (const int *)program; // size, magic, flags, cod, dat, hea, stp, cip, publics, natives, libraries
-	bool empty = !g_replaced && h[8] == h[9] && h[9] == h[10] && h[4] - h[3] < 256;
+	bool empty = g_packed && !g_replaced && h[8] == h[9] && h[9] == h[10] && h[4] - h[3] < 256;
 	patchInit(false);
+	unsigned sum = empty ? 0 : checksum(program, h[0]);
 	if (empty) {
-		const int *image = (const int *)g_packed->image;
+		std::vector<int> newer = newerScript();
+		const int *image = newer.empty() ? (const int *)g_packed->image : newer.data();
 		void *block = malloc(image[6]); // stp: room for data, heap and stack; the server frees it
 		if (block) {
 			memcpy(block, image, image[0]);
 			program = block;
-			g_replaced = true;
+			g_replaced = amx;
+			sum = newer.empty() ? g_packed->source : 0;
 			logLine("[pawn2native] empty script replaced by %s", g_packed->name);
 		}
 	}
+	g_checksums[amx] = sum;
 	int result = ((AmxInit)g_init)(amx, program);
 	patchInit(true);
 	return result;
@@ -148,9 +205,11 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 				continue;
 			}
 			logLine("[pawn2native] loaded %s%s", file.c_str(), api->image ? " (can replace an empty script)" : "");
+			std::error_code error;
+			FileTime time = std::filesystem::last_write_time(std::string(FOLDER) + "/" + file, error);
 			g_scripts.push_back({ api, false });
 			if (api->image && g_packed) logLine("[pawn2native] only one script can replace an empty one: using %s, not %s", g_packed->name, api->name);
-			else if (api->image) g_packed = api;
+			else if (api->image) { g_packed = api; g_packedTime = time; }
 		}
 	}
 
@@ -159,27 +218,30 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 		if (!pawn) return logLine("[pawn2native] no Pawn component");
 		loadFolder();
 		pawn->getEventDispatcher().addEventHandler(this);
-		if (!g_packed) return;
+		if (g_scripts.empty()) return;
 		g_init = (unsigned char *)pawn->getAmxFunctions()[20]; // amx_Init
 		memcpy(g_saved, g_init, 5);
 		if (makeWritable(g_init)) patchInit(true);
-		else logLine("[pawn2native] can't replace empty scripts here, load the real .amx");
+		else logLine("[pawn2native] can't watch scripts being loaded here, everything runs as normal Pawn");
 	}
 	void onAmxLoad(IPawnScript &script) override {
+		auto sum = g_checksums.find(script.GetAMX());
+		if (sum == g_checksums.end()) return;
 		for (Loaded &s : g_scripts)
-			if (s.api->attach(script.GetAMX(), (ExecFn)pawn->getAmxFunctions()[7], logLine)) {
+			if (s.api->source == sum->second && s.api->attach(script.GetAMX(), (ExecFn)pawn->getAmxFunctions()[7], logLine)) {
 				s.attached = true;
 				break;
 			}
 	}
 	void onAmxUnload(IPawnScript &script) override {
-		for (Loaded &s : g_scripts)
-			if (s.api->detach(script.GetAMX()) && s.api == g_packed) g_replaced = false;
+		for (Loaded &s : g_scripts) s.api->detach(script.GetAMX());
+		g_checksums.erase(script.GetAMX());
+		if (g_replaced == script.GetAMX()) g_replaced = nullptr;
 	}
 	void onTick(Microseconds, TimePoint) override { // by now the server has loaded its scripts
 		g_core->getEventDispatcher().removeEventHandler(this);
 		for (Loaded &s : g_scripts)
-			if (!s.attached) logLine("[pawn2native] %s: its Pawn script isn't loaded, or was recompiled since. Rebuild it with pawn2native.py", s.api->name);
+			if (!s.attached) logLine("[pawn2native] %s: its Pawn script isn't loaded, or was changed since. A changed script runs as normal Pawn until you compile it with pawn2native.py", s.api->name);
 	}
 	void onFree(IComponent *component) override { if (component == pawn) pawn = nullptr; }
 	void free() override {

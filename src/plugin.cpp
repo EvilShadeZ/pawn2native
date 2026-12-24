@@ -93,7 +93,7 @@ extern "C" HIDDEN const unsigned char script_image[];
 static const unsigned char *const script_image = nullptr;
 #endif
 extern "C" EXPORT const CompiledScriptApi *pawn2native_script() {
-	static const CompiledScriptApi api = { PAWN2NATIVE_API, SCRIPT_NAME, script_image, pawn2native_attach, pawn2native_detach };
+	static const CompiledScriptApi api = { PAWN2NATIVE_API, SCRIPT_NAME, SOURCE_CRC, script_image, pawn2native_attach, pawn2native_detach };
 	return &api;
 }
 
