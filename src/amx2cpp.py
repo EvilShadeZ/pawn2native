@@ -204,6 +204,13 @@ def always_fails(body):
     return False
 
 
+def hooked_functions(amx, funcs):
+    """The targets of `hook function` in pp_hooks, which points the calls to them somewhere else at startup. The generated
+    public (@Fd_, or @Fe_ and @Fl_ for early and late hooks) contains the function's address."""
+    named = {at for name, at in amx.publics if name.startswith(("@Fd_", "@Fe_", "@Fl_"))}
+    return {args[0] for f, body in funcs if f in named for _, name, args in body if name in ("const.pri", "push.c") and args[0] != f}
+
+
 def moves_heap(body):
     """Sets the heap or stack pointer itself. Pawn code calling it must run the original, to see the change."""
     return any(name == "sctrl" and args[0] in (2, 4, 5) for _, name, args in body)
@@ -293,6 +300,8 @@ def analyse(amx):
     direct = {f: "return address used by" for f, body in funcs if uses_return_address(body)}
     direct |= {f: "caller skipped by" for f, body in funcs if skips_caller(body)}
     direct |= {f: "placeholder" for f, body in funcs if always_fails(body)}
+    hooked = hooked_functions(amx, funcs)
+    direct |= {f: "hooked function" for f, _ in funcs if f in hooked}
     for f, cs in calls.items():
         hit = next((c for c in cs if c in direct), None)
         if f not in reason and hit is not None:
