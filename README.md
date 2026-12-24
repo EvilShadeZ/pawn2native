@@ -39,6 +39,26 @@ With `--embed`, the script is packed into the `.so` as well. The server can then
 - Only to build the Linux loader yourself: the open.mp SDK (`--sdk` or `$SDK`) and a folder with `amx/amx.h` (`--amx-headers` or `$AMXH`).
   A SampSharp checkout next to this folder is found by itself.
 
+## Speed
+
+How long one round of each test in [`tests/bench.pwn`](tests/bench.pwn) takes as a normal `.amx` and compiled:
+
+| Test | What one round does | `.amx` | Compiled | Faster | Faster with crashdetect |
+|---|---|---|---|---|---|
+| Sieve | finds the primes below 5,000 in a global array | 177 µs | 11.6 µs | 15× | 31× |
+| Text | makes a 60 letter sentence upper case and removes its spaces, letter by letter | 2.4 µs | 0.20 µs | 12× | 22× |
+| Sort | insertion sort of 500 numbers | 1.8 ms | 0.16 ms | 11× | 21× |
+| Loops | 10,000 loop rounds of integer maths | 106 µs | 12.1 µs | 9× | 24× |
+| Distances | compares 100 player positions with 200 places: 20,000 3D distance checks with floats, no natives for positions | 3.3 ms | 0.43 ms | 7× | 18× |
+| Calls | 8,361 calls of a tiny script function (recursive `fib(18)`) | 94 µs | 26.6 µs | 3.5× | 6× |
+| Natives | 2,000 calls of `IsPlayerConnected` and `GetPlayerState` | 37 µs | 21 µs | 1.7× | 5× |
+| Formatting | 100 calls of `format` with a string, a number and a float | 17.9 µs | 16.2 µs | 1.1× | 1.4× |
+| Callbacks | 1,000 calls of an empty callback through `CallLocalFunction` | 58 µs | 63 µs | about the same | 1.3× |
+
+The times are without crashdetect. It makes normal Pawn two to three times slower and hardly affects compiled loops, so the
+difference is larger with it. These are small loops on a Ryzen 7 5800X (Linux, `-O1`), not a real gamemode: work done in
+Pawn gets much faster, while time spent inside natives, plugins or the database stays the same.
+
 ## Limits
 
 - Functions that pause (PawnPlus tasks, `sleep`) stay in Pawn, and so do the functions that call them.
@@ -60,6 +80,7 @@ With `--embed`, the script is packed into the `.so` as well. The server can then
 | `src/plugin.cpp`, `src/script_api.h` | the part inside each compiled script that connects it |
 | `tests/compare.sh`, `tests/compare-server.sh` | small scripts, compiled against interpreted |
 | `tests/compare.py` | the same on Linux and Windows, run by GitHub for every change |
+| `tests/bench.pwn` | the speed tests above |
 | `tests/run-gamemode.sh` | runs a real gamemode with no network and a fake database |
 
 The tests need a server folder: `SERVER=path/to/server tests/compare.sh`.
