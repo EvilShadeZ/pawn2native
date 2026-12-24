@@ -20,7 +20,8 @@ EXT = ".dll" if WINDOWS else ".so"
 # script: first line, last line of its own output
 TESTS = {"test": ("hello from pawn", "before bad index"), "tricks": ("tricks start", "tricks end"),
          "rewrite": ("rewrite start", "before bad index"), "server": ("server start", "before bad index"),
-         "errors": ("Bounds", "ERRORS done 1")}
+         "errors": ("Bounds", "ERRORS done 1"),
+         "changes": ("changes start", "changes end")}
 
 
 def build(server, work, target):
@@ -104,6 +105,8 @@ def compare(server, work, loader):
         if not expected or not expected[-1].startswith(end):
             sys.exit(f"{name}: the Pawn version did not finish")
         for label, script in (("plain", name), ("embed", "empty")):
+            if (name, label) == ("changes", "embed"):
+                continue  # looks for Pawn code that --embed leaves out
             text = serve(server, work, script, end, loader, work / label / (name + EXT))
             ok = "compiled code active" in text and own_lines(text, start, end) == expected
             bad += not ok

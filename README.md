@@ -77,8 +77,11 @@ time spent inside natives, plugins or the database stays the same.
 
 - Functions that pause (PawnPlus tasks, `sleep`) stay in Pawn, and so do the functions that call them.
 - Functions that jump to computed addresses or use their caller's stack frame stay in Pawn. Compiled code can call them.
-- Libraries that rewrite the script's own code at startup only work where the build recognises them. `___` from
-  [pp_va](https://github.com/itsneufox/pp_va) works: functions that use it stay in Pawn. The build lists everything left in Pawn.
+- Some libraries change the script's own code while it starts. During startup and the first 200 ticks, functions that were
+  changed, and the compiled functions that call them, go back to Pawn. The log says so. Later changes are not noticed.
+  With `--embed` this only works for libraries the build recognises, such as the ones below.
+- `___` from [pp_va](https://github.com/itsneufox/pp_va) works: functions that use it stay in Pawn. The build lists everything
+  left in Pawn.
 - neufox's other PawnPlus libraries work too: [pp_hooks](https://github.com/itsneufox/pp_hooks) and
   [pp_foreach](https://github.com/itsneufox/pp_foreach). Functions that call a function hooked with `hook function` stay in Pawn.
 - YSI rewrites the script while it starts, so such a script starts as normal Pawn. Compiled code takes over right after
@@ -104,7 +107,7 @@ time spent inside natives, plugins or the database stays the same.
 | `tests/compare.sh`, `tests/compare-server.sh` | small scripts, compiled against interpreted |
 | `tests/compare.py` | the same on Linux and Windows, run by GitHub for every change |
 | `tests/ysi_tests/` | YSI 5 scripts that check every answer, `run.py` there runs them as Pawn and compiled |
-| `tests/run-legacy.sh` | legacy plugins: pp_foreach, pp_hooks, streamer, and a crash with crashdetect |
+| `tests/run-legacy.sh` | legacy plugins: pp_foreach, pp_hooks, streamer, and a crash with crashdetect. Linux only |
 | `tests/bench.pwn` | the speed tests above |
 | `tests/run-gamemode.sh` | runs a real gamemode with no network and a fake database |
 

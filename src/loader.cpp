@@ -24,6 +24,7 @@
 #endif
 
 static const char FOLDER[] = "scripts";
+static const int WATCH_TICKS = 200; // about a second: some libraries wait a few ticks before they change the script
 
 // The parts that differ between Windows and Linux.
 #ifdef _WIN32
@@ -75,7 +76,9 @@ struct Loaded {
 	const CompiledScriptApi *api;
 	bool attached;
 	StartFn start;
-	std::vector<unsigned char> code; // from before the script ran, until it has started
+	WatchFn watch;
+	std::vector<unsigned char> code, after; // from before the script ran, until it has started; what it should be now
+	int ticks;
 };
 static std::vector<Loaded> g_scripts;
 static ICore *g_core;
@@ -182,7 +185,7 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 	bool ticked = false;
 
 	StringView componentName() const override { return "Compiled script loader"; }
-	SemanticVersion componentVersion() const override { return SemanticVersion(0, 4, 0, 0); }
+	SemanticVersion componentVersion() const override { return SemanticVersion(0, 4, 1, 0); }
 	void onLoad(ICore *core) override {
 		g_core = core;
 		core->getEventDispatcher().addEventHandler(this);
@@ -210,7 +213,8 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 			logLine("[pawn2native] loaded %s%s", file.c_str(), api->image ? " (can replace an empty script)" : "");
 			std::error_code error;
 			FileTime time = std::filesystem::last_write_time(std::string(FOLDER) + "/" + file, error);
-			g_scripts.push_back({ api, false, (StartFn)findSymbol(library, "pawn2native_start"), {} });
+			g_scripts.push_back({ api, false, (StartFn)findSymbol(library, "pawn2native_start"),
+				(WatchFn)findSymbol(library, "pawn2native_watch"), {}, {}, 0 });
 			if (api->image && g_packed) logLine("[pawn2native] only one script can replace an empty one: using %s, not %s", g_packed->name, api->name);
 			else if (api->image) { g_packed = api; g_packedTime = time; }
 		}
@@ -230,25 +234,35 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 	void onAmxLoad(IPawnScript &script) override {
 		auto sum = g_checksums.find(script.GetAMX());
 		if (sum == g_checksums.end()) return;
-		for (Loaded &s : g_scripts)
-			if (s.api->source == sum->second && s.api->attach(script.GetAMX(), (ExecFn)pawn->getAmxFunctions()[7], logLine)) {
-				s.attached = true;
-				const unsigned char *base = *(unsigned char **)script.GetAMX(); // AMX starts with it
-				const int *h = (const int *)base;
-				if (s.start) s.code.assign(base + h[3], base + h[4]);
-				break;
+		const unsigned char *base = *(unsigned char **)script.GetAMX(); // AMX starts with it
+		const int *h = (const int *)base;
+		for (Loaded &s : g_scripts) {
+			if (s.api->source != sum->second) continue;
+			std::vector<unsigned char> code(base + h[3], base + h[4]);
+			if (!s.api->attach(script.GetAMX(), (ExecFn)pawn->getAmxFunctions()[7], logLine)) continue;
+			s.attached = true;
+			s.code.swap(code);
+			s.ticks = 0;
+			if (s.watch) {
+				s.after.resize(s.code.size());
+				s.watch(s.code.data(), s.after.data(), 0);
 			}
+			break;
+		}
 	}
 	void onAmxUnload(IPawnScript &script) override {
-		for (Loaded &s : g_scripts) if (s.api->detach(script.GetAMX())) s.code.clear();
+		for (Loaded &s : g_scripts) if (s.api->detach(script.GetAMX())) { s.code.clear(); s.after.clear(); }
 		g_checksums.erase(script.GetAMX());
 		if (g_replaced == script.GetAMX()) g_replaced = nullptr;
 	}
 	void onTick(Microseconds, TimePoint) override { // by now the server has loaded its scripts
 		for (Loaded &s : g_scripts)
 			if (!s.code.empty()) {
-				s.start(s.code.data());
+				if (!s.ticks++ && s.start) s.start(s.code.data());
+				if (s.watch && s.ticks <= WATCH_TICKS) { s.watch(s.code.data(), s.after.data(), s.ticks); continue; }
+				if (s.watch) s.watch(nullptr, nullptr, s.ticks);
 				std::vector<unsigned char>().swap(s.code);
+				std::vector<unsigned char>().swap(s.after);
 			}
 		if (ticked) return;
 		ticked = true;

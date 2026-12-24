@@ -48,6 +48,10 @@ extern const int ENTRY_COUNT;
 // The script rewrites itself while it starts: take over after that, without the functions it CHANGED (per entry).
 extern const bool LATE;
 extern unsigned char CHANGED[];
+// Which compiled function calls which, as entry numbers. For scripts that are not LATE, see mark_changed in plugin.cpp.
+struct CallDef { ucell callee, caller; };
+extern const CallDef CALLS[];
+extern const int CALL_COUNT;
 
 // Supplied by host.cpp or plugin.cpp.
 extern unsigned char *D;

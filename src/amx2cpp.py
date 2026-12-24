@@ -327,7 +327,7 @@ def main():
     src, dst = sys.argv[1:3]
     inline = "--no-inline-floats" not in sys.argv
     amx = Amx(src)
-    ins, funcs, tables, stubs, starts, size, _, reason = analyse(amx)
+    ins, funcs, tables, stubs, starts, size, calls, reason = analyse(amx)
     out = ['#include "runtime.h"']
     w = out.append
     h = 2166136261
@@ -355,7 +355,10 @@ def main():
 
     def guard(a):
         return f"if(__builtin_expect(CHANGED[{number[a]}],0)) return interpret({a}u,stk); " if late else ""
-    w(f"extern const bool LATE = {int(late)};\nunsigned char CHANGED[{len(starts) if late else 1}];")
+    w(f"extern const bool LATE = {int(late)};\nunsigned char CHANGED[{len(starts)}];")
+    edges = [] if late else [(number[c], number[f]) for f, cs in sorted(calls.items()) if f not in reason
+                             for c in sorted(cs) if c not in reason]
+    w("const CallDef CALLS[] = {" + "".join(f"{{{c},{f}}}," for c, f in edges) + f"{{0,0}}}};\nconst int CALL_COUNT = {len(edges)};")
     for a in sorted(starts - set(stubs) - {f for f, _ in funcs}):
         w(f"Regs f{a:x}(ucell stk) {{ fail(13u,{a}u,M(stk-4)); }}")
     for a, (var, t) in stubs.items():
