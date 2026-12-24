@@ -82,7 +82,9 @@ time spent inside natives, plugins or the database stays the same.
 - Libraries that rewrite the script's own code at startup only work where the build recognises them. `___` from
   [pp_va](https://github.com/itsneufox/pp_va) works: functions that use it stay in Pawn. The build lists everything left in Pawn.
 - Natives are called the same way Pawn calls them, so plugins and components work as before, at the same cost.
-- crashdetect can't see inside compiled code: no line numbers and no slow-callback warnings there.
+- crashdetect reports script errors in compiled code with the same functions, lines and values as in Pawn (compile the
+  script with `-d3` for line numbers). With `--embed` it only shows addresses and callback names. Its slow-callback
+  warnings and native names don't work in compiled code.
 - Only the 32-bit open.mp server. The Windows version is new and has only run small test scripts.
 
 ## Files
