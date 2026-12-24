@@ -11,6 +11,7 @@ env:
 jobs:
   linux:
     runs-on: ubuntu-22.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -18,10 +19,11 @@ jobs:
       - uses: actions/checkout@v4
         with: { repository: openmultiplayer/compiler, ref: "${{ env.PAWN_COMMIT }}", path: deps/pawn }
       - name: Install compilers
+        timeout-minutes: 4
         run: |
           sudo dpkg --add-architecture i386
-          sudo apt-get update -q
-          sudo apt-get install -qy g++-mingw-w64-i686 libc6:i386 libstdc++6:i386
+          sudo apt-get update -q -o Acquire::Retries=3 -o Acquire::http::Timeout=20
+          sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -qy -o Acquire::Retries=3 -o Acquire::http::Timeout=20 --no-install-recommends g++-mingw-w64-i686 libc6:i386 libstdc++6:i386
       - name: Download the server
         run: |
           gh release download $SERVER_VERSION --repo openmultiplayer/open.mp --pattern open.mp-linux-x86.tar.gz --dir deps
@@ -44,6 +46,7 @@ jobs:
   windows:
     needs: linux
     runs-on: windows-2022
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
