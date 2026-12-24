@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""Proof of concept: translate a compiled Pawn .amx (file version 8, 32-bit cells) to C++.
+
+Usage: python3 amx2cpp.py in.amx out.cpp [--no-inline-floats]
+
+Every Pawn function becomes one C++ function. Globals, stack and heap stay in one
+AMX-style memory block (D), so all addresses mean the same as in the interpreter.
+runtime.h supplies the memory, the native shell and the public lookup.
+"""
+import re
+import struct
+import sys
+
+# name:operand count, in opcode order (amx.h)
+OPS = """none:0 load.pri:1 load.alt:1 load.s.pri:1 load.s.alt:1 lref.pri:1 lref.alt:1 lref.s.pri:1
+lref.s.alt:1 load.i:0 lodb.i:1 const.pri:1 const.alt:1 addr.pri:1 addr.alt:1 stor.pri:1 stor.alt:1
+stor.s.pri:1 stor.s.alt:1 sref.pri:1 sref.alt:1 sref.s.pri:1 sref.s.alt:1 stor.i:0 strb.i:1 lidx:0
+lidx.b:1 idxaddr:0 idxaddr.b:1 align.pri:1 align.alt:1 lctrl:1 sctrl:1 move.pri:0 move.alt:0 xchg:0
+push.pri:0 push.alt:0 push.r:1 push.c:1 push:1 push.s:1 pop.pri:0 pop.alt:0 stack:1 heap:1 proc:0
+ret:0 retn:0 call:1 call.pri:0 jump:1 jrel:1 jzer:1 jnz:1 jeq:1 jneq:1 jless:1 jleq:1 jgrtr:1 jgeq:1
+jsless:1 jsleq:1 jsgrtr:1 jsgeq:1 shl:0 shr:0 sshr:0 shl.c.pri:1 shl.c.alt:1 shr.c.pri:1 shr.c.alt:1
+smul:0 sdiv:0 sdiv.alt:0 umul:0 udiv:0 udiv.alt:0 add:0 sub:0 sub.alt:0 and:0 or:0 xor:0 not:0 neg:0
+invert:0 add.c:1 smul.c:1 zero.pri:0 zero.alt:0 zero:1 zero.s:1 sign.pri:0 sign.alt:0 eq:0 neq:0
+less:0 leq:0 grtr:0 geq:0 sless:0 sleq:0 sgrtr:0 sgeq:0 eq.c.pri:1 eq.c.alt:1 inc.pri:0 inc.alt:0
+inc:1 inc.s:1 inc.i:0 dec.pri:0 dec.alt:0 dec:1 dec.s:1 dec.i:0 movs:1 cmps:1 fill:1 halt:1 bounds:1
+sysreq.pri:0 sysreq.c:1 file:0 line:0 symbol:0 srange:0 jump.pri:0 switch:1 casetbl:0 swap.pri:0
+swap.alt:0 push.adr:1 nop:0 sysreq.n:2 symtag:0 break:0 push2.c:2 push2:2 push2.s:2 push2.adr:2
+push3.c:3 push3:3 push3.s:3 push3.adr:3 push4.c:4 push4:4 push4.s:4 push4.adr:4 push5.c:5 push5:5
+push5.s:5 push5.adr:5 load.both:2 load.s.both:2 const:2 const.s:2""".split()
+OPS = [(o.split(":")[0], int(o.split(":")[1])) for o in OPS]
+
+# One-line C++ per opcode. {0} is the operand. M(a) is the cell at data address a.
+CODE = {
+    "load.pri": "pri=M({0});", "load.alt": "alt=M({0});",
+    "load.s.pri": "pri=M(frm+{0});", "load.s.alt": "alt=M(frm+{0});",
+    "lref.pri": "pri=M(M({0}));", "lref.alt": "alt=M(M({0}));",
+    "lref.s.pri": "pri=M(M(frm+{0}));", "lref.s.alt": "alt=M(M(frm+{0}));",
+    "load.i": "CHK(pri); pri=M(pri);", "lodb.i": "CHK(pri); pri=loadb(pri,{0});",
+    "const.pri": "pri={0};", "const.alt": "alt={0};",
+    "addr.pri": "pri=frm+{0};", "addr.alt": "alt=frm+{0};",
+    "stor.pri": "M({0})=pri;", "stor.alt": "M({0})=alt;",
+    "stor.s.pri": "M(frm+{0})=pri;", "stor.s.alt": "M(frm+{0})=alt;",
+    "sref.pri": "M(M({0}))=pri;", "sref.alt": "M(M({0}))=alt;",
+    "sref.s.pri": "M(M(frm+{0}))=pri;", "sref.s.alt": "M(M(frm+{0}))=alt;",
+    "stor.i": "CHK(alt); M(alt)=pri;", "strb.i": "CHK(alt); storeb(alt,pri,{0});",
+    "lidx": "pri=alt+pri*4; CHK(pri); pri=M(pri);",
+    "lidx.b": "pri=alt+(pri<<{0}); CHK(pri); pri=M(pri);",
+    "idxaddr": "pri=alt+pri*4;", "idxaddr.b": "pri=alt+(pri<<{0});",
+    "align.pri": "if({0}<4u) pri^=4u-{0};", "align.alt": "if({0}<4u) alt^=4u-{0};",
+    "move.pri": "pri=alt;", "move.alt": "alt=pri;", "xchg": "{{ucell t=pri;pri=alt;alt=t;}}",
+    "push.pri": "PUSH(pri);", "push.alt": "PUSH(alt);", "push.c": "PUSH({0});",
+    "push": "PUSH(M({0}));", "push.s": "PUSH(M(frm+{0}));", "push.adr": "PUSH(frm+{0});",
+    "pop.pri": "POP(pri);", "pop.alt": "POP(alt);",
+    "heap": "alt=HEA; HEA+={0}; STKCHK();",
+    "shl": "pri<<=(alt&31);", "shr": "pri>>=(alt&31);", "sshr": "pri=(ucell)((cell)pri>>(alt&31));",
+    "shl.c.pri": "pri<<={0};", "shl.c.alt": "alt<<={0};",
+    "shr.c.pri": "pri>>={0};", "shr.c.alt": "alt>>={0};",
+    "smul": "pri*=alt;", "umul": "pri*=alt;", "smul.c": "pri*={0};",
+    "sdiv": "sdiv(pri,alt,pri,alt);", "sdiv.alt": "sdiv(alt,pri,pri,alt);",
+    "udiv": "udiv(pri,alt,pri,alt);", "udiv.alt": "udiv(alt,pri,pri,alt);",
+    "add": "pri+=alt;", "sub": "pri=pri-alt;", "sub.alt": "pri=alt-pri;",
+    "and": "pri&=alt;", "or": "pri|=alt;", "xor": "pri^=alt;",
+    "not": "pri=!pri;", "neg": "pri=0u-pri;", "invert": "pri=~pri;", "add.c": "pri+={0};",
+    "zero.pri": "pri=0;", "zero.alt": "alt=0;", "zero": "M({0})=0;", "zero.s": "M(frm+{0})=0;",
+    "sign.pri": "if((pri&0xff)>=0x80) pri|=0xffffff00u;",
+    "sign.alt": "if((alt&0xff)>=0x80) alt|=0xffffff00u;",
+    "eq.c.pri": "pri=(pri=={0});", "eq.c.alt": "pri=(alt=={0});",
+    "inc.pri": "pri++;", "inc.alt": "alt++;", "inc": "M({0})++;", "inc.s": "M(frm+{0})++;",
+    "inc.i": "M(pri)++;", "dec.pri": "pri--;", "dec.alt": "alt--;", "dec": "M({0})--;",
+    "dec.s": "M(frm+{0})--;", "dec.i": "M(pri)--;",
+    "movs": "movs(alt,pri,{0});", "cmps": "pri=cmps(alt,pri,{0});", "fill": "fill(alt,pri,{0});",
+    "halt": "halt({0});", "bounds": "if(pri>{0}) halt(4);",
+    "swap.pri": "{{ucell t=M(stk);M(stk)=pri;pri=t;}}", "swap.alt": "{{ucell t=M(stk);M(stk)=alt;alt=t;}}",
+    "nop": "", "break": "", "push.r": "for(ucell i=0;i<{0};i++) PUSH(pri);",
+    "load.both": "pri=M({0}); alt=M({1});", "load.s.both": "pri=M(frm+{0}); alt=M(frm+{1});",
+    "const": "M({0})={1};", "const.s": "M(frm+{0})={1};",
+}
+for i in range(2, 6):  # -O2 shorthands, first operand is pushed first
+    for kind in (".c", "", ".s", ".adr"):
+        CODE[f"push{i}{kind}"] = " ".join(CODE["push" + kind].replace("{0}", "{%d}" % k) for k in range(i))
+CMP = {"eq": "pri==alt", "neq": "pri!=alt", "less": "pri<alt", "leq": "pri<=alt", "grtr": "pri>alt",
+       "geq": "pri>=alt", "sless": "(cell)pri<(cell)alt", "sleq": "(cell)pri<=(cell)alt",
+       "sgrtr": "(cell)pri>(cell)alt", "sgeq": "(cell)pri>=(cell)alt"}
+COND = {"jzer": "pri==0", "jnz": "pri!=0"}
+for k, v in CMP.items():
+    CODE[k] = f"pri=({v});"
+    COND["j" + k] = v
+# Natives simple enough to emit as plain C++ (args start at stk+4).
+FLOAT_INLINE = {
+    "floatadd": "pri=f2c(c2f(M(stk+4))+c2f(M(stk+8)));",
+    "floatsub": "pri=f2c(c2f(M(stk+4))-c2f(M(stk+8)));",
+    "floatmul": "pri=f2c(c2f(M(stk+4))*c2f(M(stk+8)));",
+    "floatdiv": "pri=f2c(c2f(M(stk+4))/c2f(M(stk+8)));",
+    "float": "pri=f2c((float)(cell)M(stk+4));",
+    "floatcmp": "pri=fcmp(c2f(M(stk+4)),c2f(M(stk+8)));",
+}
+
+
+# Natives that pause the script and resume it later through the interpreter (PawnPlus tasks/threads).
+# Functions that can reach one keep running as bytecode.
+YIELDS = re.compile(r"^(task_(wait|await|yield|detach|bind|config)|wait_|thread_|amx_(fork|commit|end|parallel|try|yield))")
+
+
+class Amx:
+    def __init__(self, path):
+        b = open(path, "rb").read()
+        (size, magic, fver, _, flags, defsize, cod, dat, hea, stp, cip, pubs, nats, libs, _, _, _
+         ) = struct.unpack_from("<iHbbhh11i", b)
+        if magic != 0xF1E0 or fver not in (8, 9):
+            sys.exit(f"unsupported file: magic {magic:x} version {fver}")
+        body = expand(b[cod:size], (hea - cod) // 4) if flags & 4 else \
+            list(struct.unpack_from(f"<{(hea - cod) // 4}I", b, cod))
+        self.code, self.data = body[:(dat - cod) // 4], body[(dat - cod) // 4:]
+        self.cod, self.dat = cod, dat
+        self.heap_start, self.stack_top, self.main = hea - dat, stp - dat, cip
+
+        def table(start, end):
+            out = []
+            for p in range(start, end, defsize):
+                addr, name = struct.unpack_from("<Ii", b, p)
+                out.append((b[name:b.index(b"\0", name)].decode("latin-1"), addr))
+            return out
+        self.publics, self.natives = table(pubs, nats), table(nats, libs)
+
+
+def expand(raw, count):
+    """Undo compact encoding: 7 bits per byte, most significant first, bit 6 of the first is the sign."""
+    out, i = [], 0
+    while i < len(raw):
+        v = -1 if raw[i] & 0x40 else 0
+        while True:
+            c = raw[i]
+            i += 1
+            v = (v << 7) | (c & 0x7F)
+            if not c & 0x80:
+                break
+        out.append(v & 0xFFFFFFFF)
+    if len(out) != count:
+        sys.exit(f"compact decode gave {len(out)} cells, expected {count}")
+    return out
+
+
+def decode(code):
+    pos = 0
+    while pos < len(code):
+        op = code[pos]
+        if op >= len(OPS):
+            sys.exit(f"unknown opcode {op} at {pos * 4:#x} ")
+        name, n = OPS[op]
+        if name == "casetbl":
+            n = 2 + 2 * code[pos + 1]
+        yield pos * 4, name, code[pos + 1:pos + 1 + n]
+        pos += 1 + n
+
+
+def blocker(amx, name, args):
+    """Why this instruction keeps its function in the interpreter, or None."""
+    if name in ("sysreq.c", "sysreq.n"):
+        nat = amx.natives[args[0]][0]
+        return nat if YIELDS.match(nat) else None
+    if name == "halt" and args[0] == 12:
+        return "sleep"
+    if name == "sctrl" and args[0] == 6 or name in (
+            "none", "ret", "call.pri", "jrel", "sysreq.pri", "jump.pri", "file", "line", "symbol", "srange", "symtag"):
+        return " ".join([name] + [str(v) for v in args])
+    # reading or changing the caller's saved frame or return address
+    if (".s" in name or name in ("addr.pri", "addr.alt", "push.adr")) and name not in ("sign.pri", "sign.alt") \
+            and any(v in (0, 4) for v in (args[:1] if name == "const.s" else args)):
+        return f"{name} {args[0]} (caller's frame)"
+    return None
+
+
+def moves_heap(body):
+    """Sets the heap or stack pointer itself. Pawn code calling it must run the original, to see the change."""
+    return any(name == "sctrl" and args[0] in (2, 4, 5) for _, name, args in body)
+
+
+def analyse(amx):
+    """Split the script into functions and decide which have to stay interpreted."""
+    ins = list(decode(amx.code))
+    tables = {a: args for a, name, args in ins if name == "casetbl"}
+    funcs = []
+    for i in ins:
+        if i[1] == "proc":
+            funcs.append((i[0], []))
+        if funcs:
+            funcs[-1][1].append(i)
+    starts = {f[0] for f in funcs}
+    # State functions: "load.pri var; switch" stubs before the first function pick the real one.
+    stubs = {}
+    for i, (addr, name, args) in enumerate(ins[:-1]):
+        if name == "proc":
+            break
+        if name == "load.pri" and ins[i + 1][1] == "switch":
+            stubs[addr] = (args[0], tables[ins[i + 1][2][0]])
+    calls, reason = {}, {}
+    for a, (_, t) in stubs.items():
+        if set(t[1::2]) - starts:
+            sys.exit(f"state stub {a:#x} jumps to a non-function")
+        calls[a] = set(t[1::2])
+    starts |= set(stubs)
+    order = sorted(starts) + [len(amx.code) * 4]
+    size = {a: b - a for a, b in zip(order, order[1:])}
+    for start, body in funcs:
+        calls[start] = {args[0] for _, name, args in body if name == "call"}
+        why = next(filter(None, (blocker(amx, name, args) for _, name, args in body)), None)
+        if why is None and calls[start] - starts:
+            why = "call into the middle of a function"
+        if why:
+            reason[start] = why
+    grew = True
+    while grew:  # their callers stay too
+        grew = False
+        for f, cs in calls.items():
+            hit = next((c for c in cs if c in reason), None)
+            if f not in reason and hit is not None:
+                reason[f] = f"calls {hit:#x}"
+                grew = True
+    return ins, funcs, tables, stubs, starts, size, calls, reason
+
+
+def main():
+    src, dst = sys.argv[1:3]
+    inline = "--no-inline-floats" not in sys.argv
+    amx = Amx(src)
+    ins, funcs, tables, stubs, starts, size, _, reason = analyse(amx)
+    out = ['#include "runtime.h"']
+    w = out.append
+    h = 2166136261
+    for v in amx.data:
+        h = ((h ^ v) * 16777619) & 0xFFFFFFFF
+    first = {}
+    for addr, name, _ in ins:
+        first.setdefault(name, addr)
+    w("#ifdef PLUGIN\n#define DATA nullptr\n#else")
+    w("static const ucell DATA[] = {" + ",".join(f"{v}u" for v in amx.data) + "};")
+    w("NativeDef NATIVES[] = {" + "".join(f'{{"{n}",0}},' for n, _ in amx.natives) + "{0,0}};\n#endif")
+    w(f"const Image IMG = {{DATA, {len(amx.data) * 4}u, {amx.heap_start}u, {amx.stack_top}u, "
+      f"{len(amx.code) * 4}u, {h}u, {first.get('proc', 0)}u, {first.get('sysreq.c', first.get('sysreq.n', 0))}u, "
+      f"{first.get('retn', 0)}u, {0 if 'sysreq.c' in first else 1}u}};")
+    if not {"sysreq.c", "sysreq.n"} & set(first):
+        sys.exit("this script calls no natives, nothing to compile")
+    for a in sorted(starts):
+        w(f"Regs f{a:x}(ucell stk);")
+
+    for a, (var, t) in stubs.items():
+        cases = "".join(f"case {t[i]}u: return f{t[i + 1]:x}(stk);" for i in range(2, len(t), 2))
+        w(f"Regs f{a:x}(ucell stk) {{ switch(M({var}u)) {{ {cases} default: return f{t[1]:x}(stk); }} }}")
+    # Large scripts: spread functions over several files (out.1.cpp, ...) by size, to compile in parallel.
+    parts = max(1, len(ins) // 25000)
+    decls = ['#include "runtime.h"'] + [f"Regs f{a:x}(ucell stk);" for a in sorted(starts)]
+    bins = [[0, i, []] for i in range(parts)] if parts > 1 else []
+    head = out
+    for start, body in sorted(funcs, key=lambda f: -len(f[1])) if bins else funcs:
+        if start in reason:
+            w(f"Regs f{start:x}(ucell) {{ halt(1003); }}")  # stays interpreted, never called from here
+            continue
+        if bins:
+            b = min(bins)
+            b[0] += len(body)
+            w = b[2].append
+        here = {a for a, _, _ in body}
+        targets = set()
+        for a, name, args in body:
+            if name == "jump" or name in COND:
+                targets.add(args[0])
+            elif name == "switch":
+                t = tables[args[0]]
+                targets.update(t[1::2])
+        # When every path returns, pawncc leaves an unreachable jump to the end of the function.
+        dead = {t for t in targets - here if t == start + size[start]}
+        if targets - here - dead:
+            sys.exit(f"jump out of function {start:#x}")
+        w(f"Regs f{start:x}(ucell stk) {{ ucell pri=0, alt=0, frm; PUSH(0); frm=stk; STKCHK();")
+        prev = None
+        for a, name, args in body:
+            if a in targets:
+                w(f"L{a:x}:;")
+                prev = None
+            x = f"{args[0]}u" if args else ""
+            if name in ("proc", "casetbl"):
+                pass
+            elif name == "call":
+                if args[0] not in starts:
+                    sys.exit(f"call to non-function {args[0]:#x}")
+                # the argument byte count is normally pushed right before the call
+                cnt = f"{prev[1][0]}u" if prev and prev[0] == "push.c" else "M(stk+4)"
+                w(f"PUSH({a + 8}u); {{ucell n={cnt}; Regs r=f{args[0]:x}(stk); pri=r.pri; alt=r.alt; stk+=8+n;}}")
+            elif name == "sysreq.c":
+                nat = amx.natives[args[0]][0]
+                if inline and nat in FLOAT_INLINE:
+                    w(FLOAT_INLINE[nat])
+                else:
+                    w(f"pri=sysreq({args[0]},stk,frm);")
+            elif name == "sysreq.n":
+                w(f"PUSH({args[1]}u); pri=sysreq({args[0]},stk,frm); stk+={args[1]}u+4;")
+            elif name == "retn":
+                w("return {pri,alt};")
+            elif name == "jump":
+                w(f"goto L{args[0]:x};")
+            elif name in COND:
+                w(f"if({COND[name]}) goto L{args[0]:x};")
+            elif name == "switch":
+                t = tables[args[0]]
+                cases = "".join(f"case {t[i]}u: goto L{t[i + 1]:x};" for i in range(2, len(t), 2))
+                w(f"switch(pri) {{ {cases} default: goto L{t[1]:x}; }}")
+            elif name == "stack":
+                w(f"alt=stk; stk+={x};" + (" STKCHK();" if args[0] >> 31 else ""))
+            elif name == "lctrl":  # unknown numbers do nothing, like in the interpreter
+                w({0: f"pri={amx.cod}u;", 1: f"pri={amx.dat}u;", 2: "pri=HEA;", 3: "pri=IMG.stack_top;",
+                   4: "pri=stk;", 5: "pri=frm;", 6: f"pri={a + 8}u;"}.get(args[0], ""))
+            elif name == "sctrl":  # 254 and 255 are crashdetect settings
+                w({2: "HEA=pri;", 4: "stk=pri;", 5: "frm=pri;"}.get(args[0], ""))
+            elif name in CODE:
+                w(CODE[name].format(*[f"{v}u" for v in args]))
+            else:
+                sys.exit(f"no translation for {name}")
+            prev = (name, args)
+        for t in dead:
+            w(f"L{t:x}:;")
+        w("halt(1001); }")
+        w = head.append
+
+    # Every function's entry is redirected, so interpreted code also ends up in the compiled versions.
+    # Functions that stay interpreted, or are too small for the redirect, are listed without code (0).
+    room = 16 if "sysreq.c" in first else 20
+    names = {a: n for n, a in amx.publics}
+    names.setdefault(amx.main, "main")
+    pawn_only = set(reason) | {f for f, body in funcs if moves_heap(body) and f not in names}
+    w("const PublicDef ENTRIES[] = {" + "".join(
+        f'{{"{names.get(a) or f"function {a:#x}"}",{0 if a in pawn_only or size[a] < room else f"f{a:x}"},{a}u,{int(a in names)}}},'
+        for a in sorted(starts)) + "};")
+    w(f"const int ENTRY_COUNT = {len(starts)};")
+    w("const PublicDef PUBLICS[] = {" + "".join(f'{{"{n}",f{a:x},{a}u,1}},' for n, a in amx.publics) + "{0,0,0,0}};")
+    w(f"const PublicFn MAIN = {'f%x' % amx.main if amx.main in starts else '0'};")
+    open(dst, "w").write("\n".join(out) + "\n")
+    for _, i, text in bins:
+        open(f"{dst.removesuffix('.cpp')}.{i + 1}.cpp", "w").write("\n".join(decls + text) + "\n")
+    print(f"{len(funcs)} functions, {len(ins)} instructions, code {len(amx.code) * 4} bytes, "
+          f"data {len(amx.data) * 4} bytes, {len(amx.natives)} natives, {len(amx.publics)} publics")
+    direct = {f"{f:#x} {names.get(f, '')}".strip(): r for f, r in reason.items() if not r.startswith("calls")}
+    print(f"left interpreted: {len(reason)} functions" + (f", because of {direct}" if direct else ""))
+
+
+if __name__ == "__main__":
+    main()
