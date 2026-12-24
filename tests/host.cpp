@@ -11,6 +11,8 @@ unsigned char *D;
 ucell HEA;
 AMX SHELL;
 static jmp_buf *g_abort;
+Regs interpret(ucell, ucell) { halt(1003); }
+ucell flags() { return 0; }
 void halt(int code) { longjmp(*g_abort, code ? code : -1); }
 
 static std::unordered_map<std::string, PublicFn> g_publics;
@@ -20,7 +22,7 @@ static int run(PublicFn fn, ucell stk, ucell bytes, cell *ret) {
 	jmp_buf env, *outer = g_abort;
 	ucell hea = HEA;
 	stk -= 4; M(stk) = bytes;
-	stk -= 4; M(stk) = 0;
+	stk -= 4; M(stk) = 0; M(stk - 4) = 0;
 	g_abort = &env;
 	int err = setjmp(env);
 	if (!err) { Regs r = fn(stk); if (ret) *ret = (cell)r.pri; }

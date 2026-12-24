@@ -167,7 +167,7 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 	}
 	void onAmxLoad(IPawnScript &script) override {
 		for (Loaded &s : g_scripts)
-			if (s.api->attach(script.GetAMX(), logLine)) {
+			if (s.api->attach(script.GetAMX(), (ExecFn)pawn->getAmxFunctions()[7], logLine)) {
 				s.attached = true;
 				break;
 			}

@@ -33,8 +33,8 @@ struct AMX { unsigned char *data; cell hea, stk, frm, pri; };
 typedef cell (*NativeFn)(AMX *amx, const cell *params);
 struct NativeDef { const char *name; NativeFn fn; };
 #endif
-struct PublicDef { const char *name; PublicFn fn; ucell addr, named; };
-struct Image { const ucell *data; ucell data_size, heap_start, stack_top, code_size, data_hash, proc_at, sysreq_at, retn_at, sysreq_n; };
+struct PublicDef { const char *name; PublicFn fn; ucell addr, named, end; }; // end: where the redirect stops
+struct Image { const ucell *data; ucell data_size, heap_start, stack_top, code_size, data_hash, proc_at, sysreq_at, retn_at, sysreq_n, back_at, back_end; };
 
 // Supplied by the generated file.
 extern const Image IMG;
@@ -56,6 +56,8 @@ extern NativeDef *NATIVE_TABLE;
 extern AMX SHELL;
 #endif
 [[noreturn]] void halt(int code);
+Regs interpret(ucell addr, ucell stk); // calls a function that stays in Pawn; its arguments and return address are pushed
+ucell flags(); // control register 9
 
 // may_alias-free: every access to the block goes through ucell.
 #define M(a) (*(ucell *)(D + (ucell)(a)))

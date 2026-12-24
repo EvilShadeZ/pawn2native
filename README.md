@@ -39,8 +39,10 @@ With `--embed`, the script is packed into the `.so` as well. The server can then
 
 ## Limits
 
-- Functions that pause (PawnPlus tasks, `sleep`), jump to computed addresses or use their caller's stack frame
-  stay in Pawn, and so do the functions that call them. The build lists them.
+- Functions that pause (PawnPlus tasks, `sleep`) stay in Pawn, and so do the functions that call them.
+- Functions that jump to computed addresses or use their caller's stack frame stay in Pawn. Compiled code can call them.
+- Libraries that rewrite the script's own code at startup only work where the build recognises them. `___` from
+  [pp_va](https://github.com/itsneufox/pp_va) works: functions that use it stay in Pawn. The build lists everything left in Pawn.
 - Natives are called the same way Pawn calls them, so plugins and components work as before, at the same cost.
 - crashdetect can't see inside compiled code: no line numbers and no slow-callback warnings there.
 - Only the 32-bit open.mp server. The Windows version is new and has only run small test scripts.
