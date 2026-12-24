@@ -177,8 +177,8 @@ REWRITTEN = {"UnsafeUnrelocateOpcode"}
 
 def rewrites_itself(amx):
     """YSI rewrites parts of the script while it starts (hooks, inline functions, ...). Then compiled code only takes over
-    after that, and functions that were changed stay in Pawn. "@CO_" callbacks are the ones that do it."""
-    return any(name.startswith("@CO_") for name, _ in amx.publics)
+    after that, and functions that were changed stay in Pawn. "@CO_" callbacks are the ones that do it. sscanf has one too, but doesn't rewrite anything."""
+    return any(name.startswith("@CO_") and name != "@CO_SSCANF" for name, _ in amx.publics)
 
 
 def uses_return_address(body):
