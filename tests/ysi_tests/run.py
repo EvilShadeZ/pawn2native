@@ -6,6 +6,7 @@
 
 YSI-folder is YSI 5.10 with its submodules: git clone --recursive https://github.com/pawn-lang/YSI-Includes
 The scripts are small and check every answer themselves, so they don't depend on the tests that come with YSI.
+y_text is not covered, it does not compile in that version of YSI.
 The server is copied to the work folder and only listens on 127.0.0.1.
 """
 import concurrent.futures as cf
@@ -18,7 +19,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from compare import EXT, WINDOWS, own_lines, serve  # noqa: E402
 
-TESTS = sorted(p.stem for p in HERE.glob("*.pwn"))
+SCRIPTS = sorted(p.stem for p in HERE.glob("*.pwn"))
+SIDE = {"pair": "pair_side"}  # a filterscript that runs together with a test
+TESTS = [s for s in SCRIPTS if s not in SIDE.values()]
 
 
 def build(server, work, target, ysi):
@@ -39,7 +42,7 @@ def build(server, work, target, ysi):
             sys.exit(f"{name}: --embed should refuse a script with YSI")
         print(f"built {name}", flush=True)
     with cf.ThreadPoolExecutor(4) as pool:
-        list(pool.map(one, TESTS))
+        list(pool.map(one, SCRIPTS))
 
 
 def compare(server, work, loader):
@@ -47,7 +50,7 @@ def compare(server, work, loader):
     def one(job):
         i, name, compiled = job
         text = serve(server, work, name, "ysi end", loader, compiled and work / (name + EXT),
-                     folder=f"server-{name}{'-compiled' * compiled}", port=17800 + i)
+                     folder=f"server-{name}{'-compiled' * compiled}", port=17800 + i, side=SIDE.get(name))
         return text, [l for l in own_lines(text, "ysi round 1", "ysi end") if not l.startswith("[")]
     jobs = [(i, name, c) for i, (name, c) in enumerate((n, c) for n in TESTS for c in (False, True))]
     with cf.ThreadPoolExecutor(4) as pool:
@@ -59,7 +62,7 @@ def compare(server, work, loader):
             print(f"{name}: FAILED as normal Pawn, so the test or YSI is wrong, not pawn2native\n{text[-3000:]}")
             bad += 1
             continue
-        ok = lines == pawn and "compiled code active" in log.split("ysi round 2")[0]
+        ok = lines == pawn and log.split("ysi round 2")[0].count("compiled code active") == 1 + (name in SIDE)
         bad += not ok
         print(f"{name}: {'same output, ' + pawn[-1].split(', ')[1] if ok else 'FAILED'}", flush=True)
         if not ok:
