@@ -82,7 +82,8 @@ time spent inside natives, plugins or the database stays the same.
 - YSI rewrites the script while it starts, so such a script starts as normal Pawn. Compiled code takes over right after
   that, except for the functions YSI changed. Tested with one large YSI 5 gamemode, not with every YSI library.
   `--embed` does not work with it.
-- Natives are called the same way Pawn calls them, so plugins and components work as before, at the same cost.
+- Compiled code calls natives directly, without the AMX machine, for components and legacy plugins alike. The native itself
+  is the same function Pawn uses, so it works as before and takes as long as before.
 - crashdetect reports script errors in compiled code with the same functions, lines and values as in Pawn (compile the
   script with `-d3` for line numbers). With `--embed` it only shows addresses and callback names. Its slow-callback
   warnings and native names don't work in compiled code.
