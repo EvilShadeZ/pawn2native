@@ -80,7 +80,8 @@ time spent inside natives, plugins or the database stays the same.
 - Libraries that rewrite the script's own code at startup only work where the build recognises them. `___` from
   [pp_va](https://github.com/itsneufox/pp_va) works: functions that use it stay in Pawn. The build lists everything left in Pawn.
 - YSI rewrites the script while it starts, so such a script starts as normal Pawn. Compiled code takes over right after
-  that, except for the functions YSI changed. Tested with one large YSI 5 gamemode, not with every YSI library.
+  that, except for the functions YSI changed. Tested with one large YSI 5 gamemode and the scripts in `tests/ysi_tests`, not with
+  every YSI library.
   `--embed` does not work with it.
 - Compiled code calls natives directly, without the AMX machine, for components and legacy plugins alike. The native itself
   is the same function Pawn uses, so it works as before and takes as long as before.
@@ -100,6 +101,7 @@ time spent inside natives, plugins or the database stays the same.
 | `src/plugin.cpp`, `src/script_api.h` | the part inside each compiled script that connects it |
 | `tests/compare.sh`, `tests/compare-server.sh` | small scripts, compiled against interpreted |
 | `tests/compare.py` | the same on Linux and Windows, run by GitHub for every change |
+| `tests/ysi_tests/` | YSI 5 scripts that check every answer, `run.py` there runs them as Pawn and compiled |
 | `tests/bench.pwn` | the speed tests above |
 | `tests/run-gamemode.sh` | runs a real gamemode with no network and a fake database |
 

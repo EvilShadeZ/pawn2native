@@ -34,30 +34,40 @@ def build(server, work, target):
             sys.exit(r.stdout)
         if name not in ("empty", "changed"):
             ext = ".dll" if target == "windows" else ".so"
-            for embed in (False, True):
-                subprocess.run([sys.executable, "-B", str(HERE.parent / "pawn2native.py"), str(work / f"{name}.amx"), "--target", target,
-                                "-o", str(work / ("embed" if embed else "plain") / (name + ext))] + ["--embed"] * embed, check=True)
+            # Both at the same time, they must not get in each other's way.
+            running = [subprocess.Popen([sys.executable, "-B", str(HERE.parent / "pawn2native.py"), str(work / f"{name}.amx"), "--target", target,
+                                         "-o", str(work / label / (name + ext))] + ["--embed"] * (label == "embed"),
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for label in ("plain", "embed")]
+            for p in running:
+                out = p.communicate()[0]
+                print(out, end="", flush=True)
+                if p.returncode:
+                    sys.exit(f"{name}: the build failed")
 
 
-def serve(server, work, name, end, loader=None, compiled=None, amx=None, age=0):
-    run = work / "server"
+def serve(server, work, name, end, loader=None, compiled=None, amx=None, age=0, folder="server", port=17794, side=None):
+    run = work / folder
     shutil.rmtree(run, ignore_errors=True)
     shutil.copytree(server, run, ignore=shutil.ignore_patterns("qawno", "*-loader.*", "scripts", "filterscripts", "gamemodes", "plugins"))
-    for folder in ("gamemodes", "scripts"):
+    for folder in ("gamemodes", "filterscripts", "scripts"):
         (run / folder).mkdir(exist_ok=True)
     shutil.copy(work / f"{name}.amx", run / "gamemodes")
     if amx:  # a changed script under the original name, this many seconds newer than the compiled one
         target = run / "gamemodes" / "version.amx"
         shutil.copyfile(work / f"{amx}.amx", target)
         os.utime(target, (time.time() + age,) * 2)
+    if side:  # a filterscript to load with it
+        shutil.copy(work / f"{side}.amx", run / "filterscripts")
     if compiled:
         shutil.copy(loader, run / "components")
         shutil.copy(compiled, run / "scripts")
+        if side:
+            shutil.copy(compiled.with_name(side + EXT), run / "scripts")
     (run / "config.json").write_text(json.dumps({
         "announce": False, "name": "test", "rcon": {"enable": False, "password": "local_test_only"},
-        "network": {"bind": "127.0.0.1", "port": 17794, "use_lan_mode": True},
+        "max_bots": 10, "network": {"bind": "127.0.0.1", "port": port, "use_lan_mode": True},
         "logging": {"enable": True, "file": "log.txt", "use_prefix": False, "use_timestamp": False},
-        "pawn": {"main_scripts": [f"{name} 1"], "side_scripts": [], "legacy_plugins": []}}))
+        "pawn": {"main_scripts": [f"{name} 1"], "side_scripts": [f"filterscripts/{side}"] if side else [], "legacy_plugins": []}}))
     log = run / "log.txt"
     text = ""
     with open(run / "output.txt", "wb") as output:

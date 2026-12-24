@@ -7,6 +7,7 @@ permissions:
 env:
   SERVER_VERSION: v1.6.7.3218
   SDK_COMMIT: 473b732b2de159773b2e2908fd11aa99f07db284
+  YSI_COMMIT: fa673344659bce16fc13f0c11151eafbdf7c890f # 5.10
   PAWN_COMMIT: 5904ab8eac2a24706f303422cf1c307b319f76f0 # has amx/amx.h
 jobs:
   linux:
@@ -18,6 +19,8 @@ jobs:
         with: { repository: openmultiplayer/open.mp-sdk, ref: "${{ env.SDK_COMMIT }}", submodules: recursive, path: deps/sdk }
       - uses: actions/checkout@v4
         with: { repository: openmultiplayer/compiler, ref: "${{ env.PAWN_COMMIT }}", path: deps/pawn }
+      - uses: actions/checkout@v4
+        with: { repository: pawn-lang/YSI-Includes, ref: "${{ env.YSI_COMMIT }}", submodules: recursive, path: deps/ysi }
       - name: Install compilers
         timeout-minutes: 4
         run: |
@@ -37,8 +40,12 @@ jobs:
         run: |
           python3 tests/compare.py build deps/Server out/linux linux
           python3 tests/compare.py build deps/Server out/windows windows
+          python3 tests/ysi_tests/run.py build deps/Server out/linux/ysi deps/ysi linux
+          python3 tests/ysi_tests/run.py build deps/Server out/windows/ysi deps/ysi windows
       - name: Test
         run: python3 tests/compare.py run deps/Server out/linux out/pawn2native-loader.so
+      - name: YSI tests
+        run: python3 tests/ysi_tests/run.py run deps/Server out/linux/ysi out/pawn2native-loader.so
       - uses: actions/upload-artifact@v4
         with: { name: loader-linux, path: out/pawn2native-loader.so }
       - uses: actions/upload-artifact@v4
@@ -73,5 +80,7 @@ jobs:
         with: { name: windows-tests, path: out/windows }
       - name: Test
         run: python tests/compare.py run deps/Server out/windows out/pawn2native-loader.dll
+      - name: YSI tests
+        run: python tests/ysi_tests/run.py run deps/Server out/windows/ysi out/pawn2native-loader.dll
       - uses: actions/upload-artifact@v4
         with: { name: loader-windows, path: out/pawn2native-loader.dll }

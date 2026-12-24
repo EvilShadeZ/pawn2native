@@ -283,6 +283,12 @@ def analyse(amx):
             why = "call into the middle of a function"
         if why:
             reason[start] = why
+    # Hand-written code can run on into the next function with a result in a register (SetTimerExAddr in YSI).
+    # Entering a function from there is no call, so both stay as they are.
+    for (start, body), (after, _) in zip(funcs, funcs[1:]):
+        if next(name for _, name, _ in reversed(body) if name != "casetbl") not in ("retn", "jump", "switch", "halt"):
+            reason.setdefault(start, "runs on into the next function")
+            reason.setdefault(after, f"reached from the end of {start:#x}")
     # Compiled code can call into bytecode, except where the call can't come back in one go.
     direct = {f: "return address used by" for f, body in funcs if uses_return_address(body)}
     direct |= {f: "caller skipped by" for f, body in funcs if skips_caller(body)}
