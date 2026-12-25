@@ -22,7 +22,7 @@ J
 	kill $pid 2>/dev/null; wait $pid 2>/dev/null
 }
 # The script's own lines, or for a crash what crashdetect says about the script. The native part has addresses in it,
-# and the names of natives are not known in compiled code (see Limits in the README).
+# and the names of natives are not known in compiled code (see crashdetect in the wiki).
 lines() {
 	if [ "$2" = crash ]; then sed -n '/^crash start/,/Native backtrace/p' "$1" | grep -v 'Native backtrace' | sed 's/ native .*/ native/'
 	else sed -n "/^$2 start/,/^$2 end/p" "$1" | grep -v '^\[connection\]'; fi

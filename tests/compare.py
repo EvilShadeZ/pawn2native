@@ -9,6 +9,7 @@ The server is copied to the work folder and only listens on 127.0.0.1.
 import difflib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -16,13 +17,15 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+PAWN2NATIVE = [os.environ["PAWN2NATIVE"]] if "PAWN2NATIVE" in os.environ else [sys.executable, "-B", str(HERE.parent / "pawn2native.py")]  # to test a single file
 WINDOWS = os.name == "nt"
 EXT = ".dll" if WINDOWS else ".so"
 # script: first line, last line of its own output
 TESTS = {"test": ("hello from pawn", "before bad index"), "tricks": ("tricks start", "tricks end"),
          "rewrite": ("rewrite start", "before bad index"), "server": ("server start", "before bad index"),
          "errors": ("Bounds", "ERRORS done 1"),
-         "opcodes": ("opcodes start", "opcodes end"), "changes": ("changes start", "changes end")}
+         "opcodes": ("opcodes start", "opcodes end"), "changes": ("changes start", "changes end"),
+         "maths": ("maths start", "Native function failed"), "nested": ("nested start", "nested end")}
 
 
 def build(server, work, target):
@@ -37,14 +40,35 @@ def build(server, work, target):
         if name not in ("empty", "changed"):
             ext = ".dll" if target == "windows" else ".so"
             # Both at the same time, they must not get in each other's way.
-            running = [subprocess.Popen([sys.executable, "-B", str(HERE.parent / "pawn2native.py"), str(work / f"{name}.amx"), "--target", target,
-                                         "-o", str(work / label / (name + ext))] + ["--embed"] * (label == "embed"),
+            running = [subprocess.Popen([*PAWN2NATIVE, str(work / f"{name}.amx"), "--target", target,
+                                         "-o", str(work / label / (name + ext))] + ["--embed"] * (label == "embed") + ["--fast-maths"] * (name == "maths"),
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for label in ("plain", "embed")]
             for p in running:
                 out = p.communicate()[0]
                 print(out, end="", flush=True)
                 if p.returncode:
                     sys.exit(f"{name}: the build failed")
+    other_versions(work, target)
+
+
+def other_versions(work, target):
+    """The version script, built for the loader before and after this one."""
+    if "PAWN2NATIVE" in os.environ:
+        return  # a single file can't be changed
+    header = (HERE.parent / "src/script_api.h").read_text()
+    number = int(re.search(r"PAWN2NATIVE_API = (\d+)", header)[1])
+    for name, other in (("old", number - 1), ("new", number + 1)):
+        copy = work / f"tool-{name}"
+        shutil.rmtree(copy, ignore_errors=True)
+        shutil.copytree(HERE.parent / "src", copy / "src")
+        shutil.copy(HERE.parent / "pawn2native.py", copy)
+        (copy / "src/script_api.h").write_text(header.replace(f"PAWN2NATIVE_API = {number}", f"PAWN2NATIVE_API = {other}"))
+        r = subprocess.run([sys.executable, "-B", str(copy / "pawn2native.py"), str(work / "version.amx"), "--target", target, "--work", str(copy / "work"),
+                            "-o", str(work / name / ("version.dll" if target == "windows" else "version.so"))],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        print(r.stdout, end="", flush=True)
+        if r.returncode:
+            sys.exit(f"{name} version: the build failed")
 
 
 def serve(server, work, name, end, loader=None, compiled=None, amx=None, age=0, folder="server", port=17794, side=None):
@@ -134,6 +158,24 @@ def changed(server, work, loader):
     return bad
 
 
+def mismatched(server, work, loader):
+    """A script for another loader version, or a library that isn't a script, is reported and the .amx runs as Pawn."""
+    bad = 0
+    for label, compiled, message in (("script too old", work / "old" / f"version{EXT}", "THIS COMPILED SCRIPT IS TOO OLD FOR YOUR LOADER:  version" + EXT),
+                                     ("loader too old", work / "new" / f"version{EXT}", "YOUR LOADER IS TOO OLD FOR THIS SCRIPT:  version" + EXT),
+                                     ("not a script", server / "components" / f"Actors{EXT}", f"Actors{EXT} isn't a script compiled by pawn2native")):
+        if not compiled.exists():
+            print(f"version, {label}: skipped")
+            continue
+        text = serve(server, work, "version", "version end", loader, compiled)
+        ok = message in text and "version 1\n" in text.replace("\r", "") and "compiled code active" not in text
+        bad += not ok
+        print(f"version, {label}: {'ok' if ok else 'FAILED'}", flush=True)
+        if not ok:
+            print(text[-3000:])
+    return bad
+
+
 if __name__ == "__main__":
     if len(sys.argv) < 4:
         sys.exit(__doc__)
@@ -143,4 +185,4 @@ if __name__ == "__main__":
         build(folder, out, sys.argv[4] if len(sys.argv) > 4 else "windows" if WINDOWS else "linux")
     else:
         component = Path(sys.argv[4]).resolve()
-        sys.exit(compare(folder, out, component) + changed(folder, out, component))
+        sys.exit(compare(folder, out, component) + changed(folder, out, component) + mismatched(folder, out, component))

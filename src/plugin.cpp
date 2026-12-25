@@ -84,6 +84,7 @@ static int entry_at(ucell at) {
 	while (high - low > 1) { int mid = (low + high) / 2; (ENTRIES[mid].addr <= at ? low : high) = mid; }
 	return low;
 }
+static void restore_error();
 static bool hand_over(int err, ucell base) {
 	Where &w = g_where;
 	const PublicDef *f = nullptr;
@@ -95,6 +96,7 @@ static bool hand_over(int err, ucell base) {
 	if (!w.at || !g_fail || !f || !f->fn || w.at < f->end || stub(g_fail, g_fail_end) ||
 		stub(g_back, g_back_end) || (cell)cells < (cell)HEA + 8 || w.frm > base) return false;
 	if (!w.rerun) {
+		restore_error(); // an error can stop several functions in a row, each in its own amx_Exec
 		ucell *c = (ucell *)(g_code + w.at);
 		g_patched = c; g_original[0] = c[0]; g_original[1] = c[1];
 		c[0] = *(ucell *)g_code; c[1] = (ucell)err; // every script starts with "halt 0"
@@ -306,7 +308,7 @@ static int callback(AMX *amx, cell index, cell *result, const cell *params) {
 			g_where.at = 0;
 		} else {
 			M(base) = saved; amx->hea = (cell)HEA; amx->stk = (cell)stk;
-			amx->frm = frm; amx->cip = cip; amx->error = 0;
+			amx->frm = frm; amx->cip = cip;
 			return 0;
 		}
 	}
@@ -314,7 +316,9 @@ static int callback(AMX *amx, cell index, cell *result, const cell *params) {
 	amx->hea = (cell)HEA; amx->stk = (cell)stk;
 	if (err) logprintf("[pawn2native] " SCRIPT_NAME ": '%s' stopped with error %d", entry.name, err);
 	if (err && !hand_over(err, base)) return err; // cip still says where
-	amx->frm = frm; amx->cip = cip; amx->error = 0;
+	// amx->error stays as the last native left it, like in the interpreter: if that native raised an error, it also stops
+	// the function that called this one through a native such as CallLocalFunction.
+	amx->frm = frm; amx->cip = cip;
 	return 0;
 }
 

@@ -23,6 +23,7 @@ SCRIPTS = sorted(p.stem for p in HERE.glob("*.pwn"))
 SIDE = {"pair": "pair_side"}  # a filterscript that runs together with a test
 TESTS = [s for s in SCRIPTS if s not in SIDE.values()]
 
+PAWN2NATIVE = [os.environ["PAWN2NATIVE"]] if "PAWN2NATIVE" in os.environ else [sys.executable, "-B", str(HERE.parents[1] / "pawn2native.py")]
 
 def build(server, work, target, ysi):
     qawno = server / "qawno"
@@ -35,7 +36,7 @@ def build(server, work, target, ysi):
                            env=dict(os.environ, LD_LIBRARY_PATH=str(qawno)), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if not amx.exists():
             sys.exit(f"{name}:\n{r.stdout}")
-        cmd = [sys.executable, "-B", str(HERE.parents[1] / "pawn2native.py"), str(amx), "--jobs", "2", "--target", target,
+        cmd = [*PAWN2NATIVE, str(amx), "--jobs", "2", "--target", target,
                "-o", str(amx.with_suffix(".dll" if target == "windows" else ".so"))]
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
         if subprocess.run([*cmd, "--embed"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
