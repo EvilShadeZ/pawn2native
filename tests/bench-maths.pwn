@@ -1,4 +1,4 @@
-// Speed of the natives that --fast-maths builds in. Prints nanoseconds per round of 1,000 calls: the best of three runs of
+// Speed of the maths natives that are built in without --slow-maths. Prints nanoseconds per round of 1,000 calls: the best of three runs of
 // at least 100 ms each. "Nothing" is the same loop without a native, so the rest of a round is the native itself.
 #include <open.mp>
 #pragma warning disable 217 // indentation: the RUN lines expand to blocks

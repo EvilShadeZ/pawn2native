@@ -88,8 +88,11 @@ extern unsigned char HELD[]; // per entry: was on the stack of a paused script, 
 
 static inline float c2f(ucell c) { float f; memcpy(&f, &c, 4); return f; }
 static inline ucell f2c(float f) { ucell c; memcpy(&c, &f, 4); return c; }
+// In this order: if both are NaN the result is the first one. C++ may swap them.
+static inline float fadd(float a, float b) { __asm__("addss %1,%0" : "+x"(a) : "xm"(b)); return a; }
+static inline float fmul(float a, float b) { __asm__("mulss %1,%0" : "+x"(a) : "xm"(b)); return a; }
 static inline ucell fcmp(float a, float b) { return a == b ? 0u : a > b ? 1u : ~0u; }
-// For --fast-maths. The compiler's own instructions, because C++ leaves the result for values that don't fit a cell open.
+// For FAST_MATHS in amx2cpp.py. The compiler's own instructions, because C++ leaves the result for values that don't fit a cell open.
 typedef float Float4 __attribute__((vector_size(16)));
 typedef double Double2 __attribute__((vector_size(16)));
 static inline ucell fsqroot(ucell c) { return f2c(__builtin_ia32_sqrtss((Float4){c2f(c)})[0]); }

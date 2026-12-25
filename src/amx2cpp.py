@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Proof of concept: translate a compiled Pawn .amx (file version 8, 32-bit cells) to C++.
 
-Usage: python3 amx2cpp.py in.amx out.cpp [--no-inline-floats] [--fast-maths] [--windows]
+Usage: python3 amx2cpp.py in.amx out.cpp [--slow-maths] [--windows]
 
 Every Pawn function becomes one C++ function. Globals, stack and heap stay in one
 AMX-style memory block (D), so all addresses mean the same as in the interpreter.
@@ -85,16 +85,16 @@ COND = {"jzer": "pri==0", "jnz": "pri!=0"}
 for k, v in CMP.items():
     CODE[k] = f"pri=({v});"
     COND["j" + k] = v
-# Natives simple enough to emit as plain C++ (args start at stk+4).
+# Natives simple enough to emit as plain C++ (args start at stk+4), unless --slow-maths says to call them all.
 FLOAT_INLINE = {
-    "floatadd": "pri=f2c(c2f(M(stk+4))+c2f(M(stk+8)));",
+    "floatadd": "pri=f2c(fadd(c2f(M(stk+4)),c2f(M(stk+8))));",
     "floatsub": "pri=f2c(c2f(M(stk+4))-c2f(M(stk+8)));",
-    "floatmul": "pri=f2c(c2f(M(stk+4))*c2f(M(stk+8)));",
+    "floatmul": "pri=f2c(fmul(c2f(M(stk+4)),c2f(M(stk+8))));",
     "floatdiv": "pri=f2c(c2f(M(stk+4))/c2f(M(stk+8)));",
     "float": "pri=f2c((float)(cell)M(stk+4));",
     "floatcmp": "pri=fcmp(c2f(M(stk+4)),c2f(M(stk+8)));",
 }
-# The same for --fast-maths, with the exact results of open.mp's own (amxfloat.c, amxcore.c, Scripting/Core/Natives.cpp).
+# More maths, with the exact results of open.mp's own (amxfloat.c, amxcore.c, Scripting/Core/Natives.cpp).
 FAST_MATHS = {
     "floatsqroot": "pri=fsqroot(M(stk+4));",
     "floatabs": "pri=fabsolute(M(stk+4));",
@@ -468,8 +468,10 @@ def analyse(amx):
 
 def main():
     src, dst = sys.argv[1:3]
-    fast = FAST_MATHS if "--fast-maths" in sys.argv else {}
-    inline = {**({} if "--no-inline-floats" in sys.argv else FLOAT_INLINE), **fast}
+    # Two older options: --no-inline-floats alone is the same as --slow-maths, with --fast-maths it only calls FLOAT_INLINE.
+    slow, no_floats = "--slow-maths" in sys.argv, "--no-inline-floats" in sys.argv
+    fast = {} if slow or no_floats and "--fast-maths" not in sys.argv else FAST_MATHS
+    inline = {**({} if slow or no_floats else FLOAT_INLINE), **fast}
     windows = "--windows" in sys.argv
     plugin = "--plugin" in sys.argv  # leaves out the script's data, which only tests/host.cpp needs
     amx = Amx(src)

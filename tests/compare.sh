@@ -24,7 +24,7 @@ clean() { sed -n '/^hello from pawn/,/^before bad index/p' "$1" | grep -v ^TIME;
 server '' "$O/interp.txt"
 server '"crashdetect"' "$O/interp-cd.txt"
 python3 -B ../src/amx2cpp.py "$O/test.amx" "$O/test-inline.cpp"
-python3 -B ../src/amx2cpp.py "$O/test.amx" "$O/test.cpp" --no-inline-floats > /dev/null
+python3 -B ../src/amx2cpp.py "$O/test.amx" "$O/test.cpp" --slow-maths > /dev/null
 for v in test test-inline; do
 	g++ -O2 -fno-strict-aliasing -I../src "$O/$v.cpp" host.cpp -o "$O/$v"
 	"$O/$v" > "$O/$v.txt"

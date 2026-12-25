@@ -63,13 +63,16 @@ def main():
     p.add_argument("--embed", action="store_true", help="pack the script in, for use with an empty script")
     p.add_argument("--name", help="name in the server log (default: the script's file name)")
     p.add_argument("--work", type=Path, help="folder for intermediate files, reused to skip unchanged work")
-    p.add_argument("--no-inline-floats", action="store_true", help="call float natives instead of building them in")
-    p.add_argument("--fast-maths", action="store_true",
-                   help="also build in the square root, sine, rounding, min, max and similar, with the same results")
+    p.add_argument("--slow-maths", action="store_true",
+                   help="call all maths natives instead of building them in, for scripts with a hook on one of them")
+    p.add_argument("--no-inline-floats", action="store_true", help=argparse.SUPPRESS)  # these two are from before --slow-maths
+    p.add_argument("--fast-maths", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) * 3 // 4))
     p.add_argument("--sdk", type=Path, default=os.environ.get("SDK", near / "external/sdk"))
     p.add_argument("--amx-headers", type=Path, default=os.environ.get("AMXH", near / "src/legacy/SampSharp/includes/sdk"))
     a = p.parse_args()
+    if a.slow_maths and a.fast_maths:
+        p.error("--slow-maths and --fast-maths are opposites")
     if not (a.amx or a.loader or a.test_stubs):
         p.error("give a script, or --loader")
     tmp = Path(tempfile.gettempdir()) / f"pawn2native-{getattr(os, 'getuid', int)()}"
@@ -167,8 +170,9 @@ def script(a, tmp):
     if folder.name in ("gamemodes", "filterscripts"):
         folder = folder.parent / "scripts"
     out = a.output or folder / f"{name}{'.dll' if windows else '.so'}"
+    maths = [o for o, on in (("--slow-maths", a.slow_maths), ("--no-inline-floats", a.no_inline_floats), ("--fast-maths", a.fast_maths)) if on]
     # Builds that differ in more than the script's contents can run at the same time, so they don't share a folder.
-    unique = zlib.crc32(repr((str(a.amx.resolve()), a.embed, a.fast_maths)).encode())
+    unique = zlib.crc32(repr((str(a.amx.resolve()), a.embed, maths)).encode())
     work = a.work or tmp / f"scripts-{a.target}" / f"{re.sub(r'[^!-~]', '_', name)}-{unique:08x}"
     work.mkdir(parents=True, exist_ok=True)
     # The loader compares this with the .amx the server loads. Debug information after the script doesn't count.
@@ -178,12 +182,12 @@ def script(a, tmp):
 
     # Translate and compile, unless nothing changed since last time.
     parts = [SRC / f for f in ("amx2cpp.py", "runtime.h")]
-    key = hashlib.sha256(b"".join(f.read_bytes() for f in [a.amx] + parts) + repr((gxx, flags, a.no_inline_floats, a.fast_maths, PACKED and str(HERE))).encode())
+    key = hashlib.sha256(b"".join(f.read_bytes() for f in [a.amx] + parts) + repr((gxx, flags, maths, PACKED and str(HERE))).encode())
     keyfile = work / "key"
     if not keyfile.exists() or keyfile.read_text() != key.hexdigest():
         for f in [*work.glob("gen*"), keyfile]:
             f.unlink(missing_ok=True)
-        extra = ["--no-inline-floats"] * a.no_inline_floats + ["--fast-maths"] * a.fast_maths + ["--windows"] * windows
+        extra = maths + ["--windows"] * windows
         print(run(sys.executable, "-B", SRC / "amx2cpp.py", a.amx, work / "gen.cpp", "--plugin", *extra), end="")
         sources = sorted(work.glob("gen*.cpp"), key=lambda f: -f.stat().st_size)
         print(f"compiling {len(sources)} parts...", flush=True)
@@ -199,7 +203,7 @@ def script(a, tmp):
     if image:
         print(run(sys.executable, "-B", SRC / "hollow.py", a.amx, image), end="")
     if windows:
-        return link_dll(gxx, out, work, objects, image, a.fast_maths)
+        return link_dll(gxx, out, work, objects, image, not maths or "--fast-maths" in maths)
     asm = ('.section .rodata\n.balign 16\n.globl script_image\n.hidden script_image\nscript_image:\n'
            f'.incbin "{image.resolve()}"\n') if image else ""
     link(out, work, objects, asm)
