@@ -12,7 +12,7 @@ env:
 jobs:
   linux:
     runs-on: ubuntu-22.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -24,11 +24,13 @@ jobs:
       - name: Check the version number shared by loader and scripts
         run: python3 tests/api_version.py
       - name: Install compilers
-        timeout-minutes: 4
         run: |
           sudo dpkg --add-architecture i386
           sudo apt-get update -q -o Acquire::Retries=3 -o Acquire::http::Timeout=20
-          sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -qy -o Acquire::Retries=3 -o Acquire::http::Timeout=20 --no-install-recommends g++-mingw-w64-i686 libc6:i386 libstdc++6:i386 libatomic1:i386
+          # GitHub's package server is very slow at times: try again on a new connection, which goes on where the last one stopped.
+          packages() { sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a "$@" -qy -o Acquire::Retries=3 -o Acquire::http::Timeout=20 --no-install-recommends g++-mingw-w64-i686 libc6:i386 libstdc++6:i386 libatomic1:i386; }
+          for try in 1 2 3; do packages timeout 240 apt-get install --download-only && break; done
+          packages apt-get install
       - name: Download the server
         run: |
           gh release download $SERVER_VERSION --repo openmultiplayer/open.mp --pattern open.mp-linux-x86.tar.gz --dir deps
@@ -89,7 +91,7 @@ jobs:
   single-file:
     needs: [linux, windows]
     runs-on: ubuntu-26.04 # its g++ and Python go into the Linux file
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       WINLIBS: https://github.com/brechtsanders/winlibs_mingw/releases/download/15.2.0posix-14.0.0-msvcrt-r7/winlibs-i686-posix-dwarf-gcc-15.2.0-mingw-w64msvcrt-14.0.0-r7.7z
       WINLIBS_SHA256: 3b772c700436a2235ac1640ff44f61996d28f418f67a209a8b04be3301d74f23
@@ -105,7 +107,10 @@ jobs:
         run: |
           sudo dpkg --add-architecture i386
           sudo apt-get update -q -o Acquire::Retries=3 -o Acquire::http::Timeout=20
-          sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -qy -o Acquire::Retries=3 -o Acquire::http::Timeout=20 --no-install-recommends g++ zlib1g-dev g++-mingw-w64-i686 libstdc++6:i386 7zip
+          # GitHub's package server is very slow at times: try again on a new connection, which goes on where the last one stopped.
+          packages() { sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a "$@" -qy -o Acquire::Retries=3 -o Acquire::http::Timeout=20 --no-install-recommends g++ zlib1g-dev g++-mingw-w64-i686 libstdc++6:i386 7zip; }
+          for try in 1 2 3; do packages timeout 240 apt-get install --download-only && break; done
+          packages apt-get install
       - name: Download g++ and Python for Windows
         run: |
           curl -sfL --retry 3 -o deps/winlibs.7z "$WINLIBS"
