@@ -29,11 +29,9 @@
 #endif
 #include <windows.h>
 #include <intrin.h>
-#include <malloc.h>
 #define NOINLINE __declspec(noinline)
 #define UNLIKELY(x) (x)
 #else
-#include <alloca.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <execinfo.h>
@@ -522,8 +520,9 @@ static Problem examine(Script &s, const Running &r, int error) {
 			return true;
 		};
 		if (fits(left)) {
-			p.complete = p.hasIndex = true;
-			p.index = (cell)g_leftover[g_places.pri[g_way]];
+			p.complete = true;
+			p.hasIndex = g_places.pri[g_way] >= 0;
+			if (p.hasIndex) p.index = (cell)g_leftover[g_places.pri[g_way]];
 		} else { // something else ran in between: look for it on the script's stack, and only believe it if there is just one
 			Trace found;
 			int count = 0;
@@ -785,7 +784,16 @@ static int AMXAPI noNatives(AMX *, cell, cell *, const cell *) { return AMX_ERR_
 // The interpreter also saves the registers of its caller on the stack. So the values to look for may never be in one of those,
 // and are only kept inverted, where the compiler has to read them again each time.
 NOINLINE static void inverted(volatile cell *to, const volatile cell *from) { *to = ~*from; }
-NOINLINE static void measure(ExecFn run, Places &places) {
+// Calls it with the stack this many cells lower. Not with alloca(), which can round the stack to a multiple of 16 itself, and
+// directly before the call, because measure() can do the same.
+template <int CELLS> NOINLINE static int runLower(ExecFn run, AMX *amx, cell *result) {
+	volatile cell space[CELLS];
+	space[0] = 0;
+	const int error = run(amx, result, AMX_EXEC_MAIN);
+	space[0] = 1;
+	return error;
+}
+template <int CELLS> NOINLINE static void measure(ExecFn run, Places &places) {
 	struct { AMX_HEADER h; cell code[10]; cell stack[64]; } program;
 	std::vector<int> pri, frm;
 	for (int round = 0; round < 3; round++) {
@@ -811,7 +819,7 @@ NOINLINE static void measure(ExecFn run, Places &places) {
 		const volatile cell hiddenFrm = ~(amx.stk - 12);
 		cell result;
 		memset(g_leftover, 0, sizeof g_leftover);
-		if (run(&amx, &result, AMX_EXEC_MAIN) != AMX_ERR_BOUNDS) return;
+		if (runLower<CELLS>(run, &amx, &result) != AMX_ERR_BOUNDS) return;
 		auto keep = [&](std::vector<int> &places, const volatile cell &hidden) {
 			std::vector<int> now;
 			for (int i = 0; i < LEFTOVER; i++)
@@ -821,19 +829,19 @@ NOINLINE static void measure(ExecFn run, Places &places) {
 		keep(pri, hiddenPri);
 		keep(frm, hiddenFrm);
 	}
-	if (pri.empty() || frm.empty()) return;
-	places.pri[g_way] = pri[0];
-	places.frm[g_way] = frm[0];
-}
-NOINLINE static void measureLower(ExecFn run, Places &places, int cells) { // with the stack this much lower
-	volatile char *space = (volatile char *)alloca(cells * 4);
-	space[0] = 0;
-	measure(run, places);
-	space[0] = 1;
+	if (!pri.empty()) places.pri[g_way] = pri[0];
+	if (!frm.empty()) places.frm[g_way] = frm[0];
 }
 static void calibrate(ExecFn run, Places &places) {
 	places = Places();
-	for (int cells = 1; cells <= 8; cells++) measureLower(run, places, cells);
+	measure<1>(run, places);
+	measure<2>(run, places);
+	measure<3>(run, places);
+	measure<4>(run, places);
+	measure<5>(run, places);
+	measure<6>(run, places);
+	measure<7>(run, places);
+	measure<8>(run, places);
 }
 
 // ---- Profile ----

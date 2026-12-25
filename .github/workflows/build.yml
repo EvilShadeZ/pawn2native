@@ -101,6 +101,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: loader-windows, path: out/pawn2native-loader.dll }
       - uses: actions/upload-artifact@v4
+        if: success() || failure() # to look at it when its tests fail
         with: { name: crashdetect-windows, path: out/pawn2native-crashdetect.dll }
   single-file:
     needs: [linux, windows]
