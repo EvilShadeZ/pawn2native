@@ -218,7 +218,7 @@ static std::vector<DirectFn> g_direct;
 static int execHook(AMX *amx, int *result, int index) {
 	if (index != -1) // AMX_EXEC_MAIN
 		for (DirectFn direct : g_direct) {
-			const int answer = direct(amx, result, index);
+			const int answer = direct(amx, result, index, (ServerExec)g_exec);
 			if (answer >= 0) return answer;
 			if (answer == DIRECT_CONTINUE) { index = -2; break; } // AMX_EXEC_CONT
 		}

@@ -4,4 +4,5 @@
 // it goes on after a pause. Returns the error, or 0, or one of these.
 enum { DIRECT_NO = -1, // not a compiled callback, or not a normal moment. Nothing was changed: amx_Exec has to do it
 	DIRECT_CONTINUE = -2 }; // the interpreter has to go on from the registers in the AMX, with AMX_EXEC_CONT
-typedef int (*DirectFn)(void *amx, int *result, int index);
+typedef int (*ServerExec)(void *amx, int *result, int index); // the server's amx_Exec, without this in front of it
+typedef int (*DirectFn)(void *amx, int *result, int index, ServerExec exec);

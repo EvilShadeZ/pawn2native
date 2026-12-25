@@ -673,6 +673,14 @@ def main():
     w("extern const unsigned char RESUMES[] = {" + ",".join(str(
         0 if a not in bodies else 2 if a in reach and a not in reason else
         int(a in pawn_only or size[a] < room or resumes(amx, bodies[a], tables, ends[a]))) for a in sorted(starts)) + "};")
+    # Functions that never call one in Pawn, whatever they call. Only those can run on a thread with sync_interrupt.
+    mixed = set(starts) if late else set(reason)
+    grew = True
+    while grew:
+        more = {f for f, cs in calls.items() if f not in mixed and cs & mixed}
+        mixed |= more
+        grew = bool(more)
+    w("extern const unsigned char PURE[] = {" + ",".join(str(int(a not in mixed)) for a in sorted(starts)) + "};")
     detaches = {a + 8 for a, name, args in ins if name == "sysreq.c" and amx.natives[args[0]][0] == "thread_detach"} & set(points_of)
     # Natives go through this table on a PawnPlus thread, see on_thread in plugin.cpp.
     w(f"#ifdef PLUGIN\nNativeDef THREAD_TABLE[{len(amx.natives) if detaches else 1}];\n#endif\nextern const int THREAD_NATIVES = {len(amx.natives) if detaches else 0};")
