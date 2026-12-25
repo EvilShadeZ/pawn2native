@@ -782,6 +782,9 @@ static void *hook(unsigned char *function, void *to) {
 
 static int AMXAPI noNatives(AMX *, cell, cell *, const cell *) { return AMX_ERR_NATIVE; }
 // Runs "proc; push.c 0; const.pri X; bounds 1" with known values and looks where the interpreter left them.
+// The interpreter also saves the registers of its caller on the stack. So the values to look for may never be in one of those,
+// and are only kept inverted, where the compiler has to read them again each time.
+NOINLINE static void inverted(volatile cell *to, const volatile cell *from) { *to = ~*from; }
 NOINLINE static void measure(ExecFn run, Places &places) {
 	struct { AMX_HEADER h; cell code[10]; cell stack[64]; } program;
 	std::vector<int> pri, frm;
@@ -794,9 +797,10 @@ NOINLINE static void measure(ExecFn run, Places &places) {
 		h.cod = h.publics = h.natives = h.libraries = h.pubvars = h.tags = h.nametable = sizeof h;
 		h.dat = h.hea = sizeof h + sizeof program.code;
 		h.cip = 8;
-		const cell value = 0x5A17C001 + round * 0x01010100;
-		const cell code[] = { (cell)g_opcodes[HALT], 0, (cell)g_opcodes[PROC_], (cell)g_opcodes[PUSH_C], 0, (cell)g_opcodes[CONST_PRI], value, (cell)g_opcodes[BOUNDS], 1, 0 };
+		const cell code[] = { (cell)g_opcodes[HALT], 0, (cell)g_opcodes[PROC_], (cell)g_opcodes[PUSH_C], 0, (cell)g_opcodes[CONST_PRI], 0, (cell)g_opcodes[BOUNDS], 1, 0 };
 		memcpy(program.code, code, sizeof code);
+		const volatile cell hiddenPri = ~(0x5A17C001 + round * 0x01010100);
+		inverted(&program.code[6], &hiddenPri);
 		AMX amx;
 		memset(&amx, 0, sizeof amx);
 		amx.base = (unsigned char *)&program;
@@ -804,17 +808,18 @@ NOINLINE static void measure(ExecFn run, Places &places) {
 		amx.flags = AMX_FLAG_RELOC | AMX_FLAG_NTVREG;
 		amx.stp = sizeof program.stack - 4;
 		amx.stk = amx.stp - 20 - round * 8;
+		const volatile cell hiddenFrm = ~(amx.stk - 12);
 		cell result;
 		memset(g_leftover, 0, sizeof g_leftover);
 		if (run(&amx, &result, AMX_EXEC_MAIN) != AMX_ERR_BOUNDS) return;
-		auto keep = [&](std::vector<int> &places, ucell wanted) {
+		auto keep = [&](std::vector<int> &places, const volatile cell &hidden) {
 			std::vector<int> now;
 			for (int i = 0; i < LEFTOVER; i++)
-				if (g_leftover[i] == wanted && (!round || std::count(places.begin(), places.end(), i))) now.push_back(i);
+				if (g_leftover[i] == ~(ucell)hidden && (!round || std::count(places.begin(), places.end(), i))) now.push_back(i);
 			places = now;
 		};
-		keep(pri, value);
-		keep(frm, amx.stk - 12);
+		keep(pri, hiddenPri);
+		keep(frm, hiddenFrm);
 	}
 	if (pri.empty() || frm.empty()) return;
 	places.pri[g_way] = pri[0];
