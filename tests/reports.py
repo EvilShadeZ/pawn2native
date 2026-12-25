@@ -27,7 +27,7 @@ CRASH = ("The server crashed while crash-d3 was running: invalid memory access| 
 
 def build(server, work, target):
     qawno = server / "qawno"
-    for name in ("errors-d3", "errors-d0", "crash-d3", "slow-d0"):
+    for name in ("errors-d3", "errors-d0", "crash-d3", "slow-d0", "profile-d3"):
         source, level = name.split("-")
         env = dict(compare.os.environ, LD_LIBRARY_PATH=str(qawno))
         subprocess.run([str(c) for c in (qawno / ("pawncc.exe" if WINDOWS else "pawncc"), HERE / f"{source}.pwn", f"-i{qawno / 'include'}",
@@ -64,6 +64,25 @@ def slow(label, text, also=()):
     return not ok
 
 
+def profile(label, text):
+    """Whether the profile agrees with the times that the script measured itself."""
+    lines = report(text)
+    # The callbacks come first, so for a name that is in two lists that one counts.
+    found = {m[2]: float(m[1]) for m in (re.match(r" +(\d+\.\d) ms +\d+\.\d%  (\w+)", l) for l in lines[::-1]) if m}
+    real = re.search(r"PROFILE Mix (\d+) MixMore (\d+) Cells (\d+) Texts (\d+)", text)
+    ok = bool(real) and any(l.startswith("Profile of 5 s: scripts ran for") for l in lines) and {"Work", "Outer", "Inner", "format"} <= found.keys()
+    if ok:
+        total = sum(map(int, real.groups()))
+        # MixMore also runs in Outer, so it can have more. The reading of the clock counts for Work or its natives.
+        for name, ms in zip(("Mix", "MixMore", "Cells", "Texts"), map(int, real.groups())):
+            ok = ok and found.get(name, 0) > ms * 0.7 and (name == "MixMore" or found[name] < ms * 1.3)
+        ok = ok and abs(found["Work"] - total) < total * 0.2 and found["format"] > found["Texts"] * 0.8 and found["Inner"] <= found["Outer"]
+    print(f"profile, {label}: {'ok' if ok else 'FAILED'}", flush=True)
+    if not ok:
+        print("\n".join([*lines, real[0] if real else "no times"]))
+    return not ok
+
+
 def main():
     server, work = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
     loader, component = Path(sys.argv[3]).resolve(), Path(sys.argv[4]).resolve()
@@ -74,6 +93,9 @@ def main():
         bad += check(f"{name}, compiled", report(serve(server, work, name, "ERRORS done 1", loader, work / "plain" / (name + EXT), components=[component])), expected, pawn)
     for label, script in (("Pawn", None), ("compiled", work / "plain" / ("slow-d0" + EXT))):
         bad += slow(label, serve(server, work, "slow-d0", "SLOW done", loader if script else None, script, components=[component], settings={"slow_callback_ms": 20}))
+        script = script and work / "plain" / ("profile-d3" + EXT)
+        if not WINDOWS or not script:  # compiled functions have no names on Windows
+            bad += profile(label, serve(server, work, "profile-d3", "PROFILE done", loader if script else None, script, components=[component]))
     if not WINDOWS:
         plugin = work / "crash-plugin.so"
         subprocess.run(["g++", "-m32", "-shared", "-fPIC", "-nostdlib", "-ffreestanding", str(HERE / "crash-plugin.cpp"), "-o", str(plugin)], check=True)

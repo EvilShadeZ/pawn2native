@@ -6,8 +6,11 @@
 // the C stack right after it returned. Where exactly is measured once at startup with a tiny script, see calibrate().
 #include <sdk.hpp>
 #include <Server/Components/Pawn/pawn.hpp>
+#include <Server/Components/Console/console.hpp>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <cmath>
 #include <csignal>
 #include <cstdarg>
@@ -16,7 +19,10 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <mutex>
+#include <random>
 #include <string>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -28,8 +34,14 @@
 #define UNLIKELY(x) (x)
 #else
 #include <dlfcn.h>
+#include <elf.h>
 #include <execinfo.h>
+#include <fcntl.h>
+#include <link.h>
+#include <pthread.h>
+#include <semaphore.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <ucontext.h>
 #include <x86intrin.h>
 #include <unistd.h>
@@ -75,6 +87,22 @@ struct Running { // one amx_Exec, kept on the C stack
 	}
 };
 static Running *g_running;
+static inline Running begin(AMX *amx, int index, Running *outer) {
+	Running r = { amx, index, amx->stk, amx->cip, amx->frm, outer };
+	if (outer && outer->amx == amx) { // a second callback from the same native
+		const auto place = outer->place();
+		r.cip = place.first; r.frm = place.second;
+	}
+	return r;
+}
+static inline void end(const Running &r) {
+	for (Running *o = r.outer; o; o = o->outer) {
+		if (o->amx != r.amx) continue;
+		o->endCip = r.amx->cip; o->endFrm = r.amx->frm;
+		o->beforeCip = r.cip; o->beforeFrm = r.frm;
+		break;
+	}
+}
 static uintptr_t g_thread; // plugins can run scripts in other threads, those are left alone
 static inline uintptr_t thisThread() {
 #ifdef _WIN32
@@ -106,8 +134,15 @@ struct Script {
 	size_t lineCount = 0;
 	std::vector<const DebugSymbol *> symbols;
 	std::map<short, const char *> tags;
+	struct Compiled { uintptr_t from, to; ucell address; }; // the machine code of one function
+	std::vector<Compiled> compiled;     // only for a profile, see readCompiled()
+	uintptr_t moduleFrom = 0, moduleTo = 0; // the whole .so or .dll
+	uintptr_t linksFrom = 0, linksTo = 0;   // its jumps to the C library
+	const void *compiledFor = nullptr;  // the amx->callback it was read for
+	std::atomic<bool> ready{ false };
 };
 static std::vector<Script *> g_scripts;
+static std::mutex g_scriptsLock; // the profiler's thread uses them too
 static ucell g_opcodes[OPCODES]; // how each opcode looks in memory: on Linux the server replaces them with addresses
 
 static Script *find(AMX *amx) {
@@ -412,7 +447,7 @@ static bool isCall(AMX *amx, cell back) {
 }
 static bool isStub(AMX *amx, cell back) { return isCode(amx, back) && code(amx, back + 4) == STUB_RETURN; }
 // From a function to the one that was started by the server, or by compiled code. False if that is not where the frames lead.
-static bool follow(const Running &r, ucell address, cell frm, Trace &trace) {
+template <class Frames> static bool follow(const Running &r, ucell address, cell frm, Frames &trace) {
 	AMX *amx = r.amx;
 	for (;;) { // ends, because every frame is above the one before
 		if (!isMemory(amx, frm) || !isMemory(amx, frm + 8)) return false;
@@ -623,21 +658,12 @@ NOINLINE static void report(Running &r, int error) {
 
 static int execHook(AMX *amx, cell *result, int index) {
 	if (UNLIKELY(thisThread() != g_thread || (amx->flags & AMX_FLAG_BROWSE))) return g_exec(amx, result, index);
-	Running r = { amx, index, amx->stk, amx->cip, amx->frm, g_running };
-	if (g_running && g_running->amx == amx) { // a second callback from the same native
-		const auto place = g_running->place();
-		r.cip = place.first; r.frm = place.second;
-	}
+	Running r = begin(amx, index, g_running);
 	g_running = &r;
 	const int error = run(amx, result, index);
 	if (UNLIKELY(fails(error))) report(r, error);
 	g_running = r.outer;
-	for (Running *o = r.outer; o; o = o->outer) {
-		if (o->amx != amx) continue;
-		o->endCip = amx->cip; o->endFrm = amx->frm;
-		o->beforeCip = r.cip; o->beforeFrm = r.frm;
-		break;
-	}
+	end(r);
 	return error;
 }
 
@@ -750,7 +776,8 @@ static void *hook(unsigned char *function, void *to) {
 
 static int AMXAPI noNatives(AMX *, cell, cell *, const cell *) { return AMX_ERR_NATIVE; }
 // Runs "proc; push.c 0; const.pri X; bounds 1" with known values and looks where the interpreter left them.
-static void calibrate() {
+static void calibrate(ExecFn run, int &priPlace, int &frmPlace) {
+	priPlace = frmPlace = -1;
 	struct { AMX_HEADER h; cell code[10]; cell stack[64]; } program;
 	std::vector<int> pri, frm;
 	for (int round = 0; round < 3; round++) {
@@ -785,8 +812,487 @@ static void calibrate() {
 		keep(frm, amx.stk - 12);
 	}
 	if (pri.empty() || frm.empty()) return;
-	g_pri = pri[0];
-	g_frm = frm[0];
+	priPlace = pri[0];
+	frmPlace = frm[0];
+}
+
+// ---- Profile ----
+
+// "profile 60" in the console: for that long, a second thread looks about 1000 times a second what the main thread is doing.
+// Nothing of this is active before. On Linux it looks with a signal, but only while a script is running, and not while the main
+// thread is waiting for something, because a signal can end that early. On Windows it stops the main thread for a moment.
+
+static int plainHook(AMX *amx, cell *result, int index) { return g_exec(amx, result, index); }
+
+struct Profiled : Running {
+	Script *script;
+	volatile ucell *top; // see run(): the interpreter's variables are at a fixed distance
+};
+static std::atomic<Profiled *> g_profiled;
+static ExecFn g_notProfiled; // what g_exec was before
+static int g_livePri = -1, g_liveFrm = -1;
+static uintptr_t g_stackTop; // of the main thread
+static uintptr_t g_execFrom, g_execTo; // the interpreter
+static struct { uintptr_t from, to; } g_library[2]; // the C library, which scripts and natives both use
+
+static bool g_alone = true; // without the crashdetect plugin, which is between this and the interpreter
+static bool g_measuring; // calibrate() is running
+// All calls of the original go through here during a profile.
+NOINLINE static int profiledExec(AMX *amx, cell *result, int index) {
+	volatile ucell top = 0;
+	if (UNLIKELY(thisThread() != g_thread)) return g_notProfiled(amx, result, index);
+	Profiled *outer = g_profiled.load(std::memory_order_relaxed);
+	Profiled r = { begin(amx, index, outer), find(amx), &top };
+	g_profiled.store(&r, std::memory_order_release);
+	const int error = g_notProfiled(amx, result, index);
+	if (UNLIKELY(g_measuring)) copyLeftover(&top);
+	g_profiled.store(outer, std::memory_order_release);
+	end(r);
+	return error;
+}
+struct Sample {
+	enum { IDLE, FUNCTION, NATIVE, UNKNOWN } kind;
+	ucell address; // in the function, or after the call of the native
+	Script *script;
+	int callbacks;
+	struct { Script *script; int index; } callback[12]; // from the inside to the outside
+};
+// Copies what is running, if there can be one at that place. The profiler's thread can read it while it is changing. The copy may
+// then be nonsense, but everything above a running callback is always there to read, so callers only follow these upwards.
+static bool copyRunning(const void *p, Profiled &copy) {
+	const uintptr_t at = (uintptr_t)p;
+	if (!p || (at & 3) || at > g_stackTop - sizeof copy) return false;
+	memcpy(&copy, p, sizeof copy);
+	return true;
+}
+
+// The compiled function at this place in memory, or null.
+static const Script::Compiled *compiledAt(const Script &s, uintptr_t at) {
+	const Script::Compiled *first = s.compiled.data(), *last = first + s.compiled.size();
+	if (first == last || at < first->from || at >= last[-1].to) return nullptr;
+	const Script::Compiled *next = std::upper_bound(first, last, at, [](uintptr_t a, const Script::Compiled &c) { return a < c.from; });
+	return next != first && at < next[-1].to ? next - 1 : nullptr;
+}
+struct Nowhere { void push_back(Frame) {} };
+
+// What the main thread is doing: it is stopped at eip, or waiting for something if that is 0. This can run in the middle of
+// anything, so it only reads, and uses no memory of its own.
+static void look(Sample &sample, uintptr_t eip, uintptr_t esp) {
+	const void *const place = g_profiled.load(std::memory_order_acquire);
+	Profiled running, outer;
+	sample.kind = Sample::IDLE;
+	sample.callbacks = 0;
+	if (!copyRunning(place, running)) return;
+	const Profiled *const r = &running;
+	Script *s = sample.script = r->script;
+	sample.kind = Sample::UNKNOWN;
+	const void *at = place;
+	for (Profiled o = running; sample.callbacks < 12; o = outer) {
+		const void *next = o.outer;
+		const bool more = next > at && copyRunning(next, outer);
+		// compiled code that runs a Pawn function is no callback
+		if (!(o.index == AMX_EXEC_CONT && more && outer.amx == o.amx)) sample.callback[sample.callbacks++] = { o.script, o.index };
+		if (!more) break;
+		at = next;
+	}
+	if (!s) return;
+	if (!eip) { // only natives wait
+		if (std::find(g_scripts.begin(), g_scripts.end(), s) == g_scripts.end() || s->amx != r->amx) return;
+		sample.kind = Sample::NATIVE;
+		sample.address = r->place().first;
+		return;
+	}
+	const bool ready = s->ready.load(std::memory_order_acquire);
+	const bool started = g_liveFrm < 0 || esp <= (uintptr_t)(r->top - 1 - g_liveFrm); // the interpreter has its variables
+	const bool module = ready && eip >= s->moduleFrom && eip < s->moduleTo;
+	bool library = false;
+	for (auto &l : g_library) library = library || (eip >= l.from && eip < l.to);
+	const Script::Compiled *compiled = module ? compiledAt(*s, eip) : nullptr;
+	bool interpreter = eip >= g_execFrom && eip < g_execTo;
+	// In something small that the script's machine code or the interpreter called, such as memmove? Then the return address is
+	// near. An old one from another call can still be there too, so it has to be a call that fits.
+	for (uintptr_t at = (esp + 3) & ~3, end = std::min((uintptr_t)place, at + 256); (module || library) && !compiled && !interpreter && at < end; at += 4) {
+		const uintptr_t back = *(const uintptr_t *)at;
+		const bool toInterpreter = library && back > g_execFrom + 5 && back <= g_execTo;
+		const Script::Compiled *to = ready && !toInterpreter ? compiledAt(*s, back - 5) : nullptr;
+		if ((!toInterpreter && !to) || *(const unsigned char *)(back - 5) != 0xE8) continue;
+		const uintptr_t target = back + *(const int *)(back - 4);
+		if (toInterpreter) interpreter = target < g_execFrom || target >= g_execTo;
+		else if (module || (target >= s->linksFrom && target < s->linksTo)) compiled = to;
+	}
+	if (compiled) {
+		sample.kind = Sample::FUNCTION;
+		sample.address = compiled->address;
+	} else if (!started) { // just before the first or after the last instruction
+		if (r->index < AMX_EXEC_MAIN) return;
+		sample.kind = Sample::FUNCTION;
+		sample.address = publicAddress(r->amx, r->index);
+	} else if (!interpreter && !module) { // everything else that a script calls is a native
+		sample.kind = Sample::NATIVE;
+		sample.address = r->place().first;
+	} else if (g_liveFrm >= 0) {
+		const cell frm = (cell)r->top[-1 - g_liveFrm];
+		Nowhere nowhere;
+		if (!isMemory(r->amx, frm) || !follow(*r, 0, frm, nowhere)) return;
+		const cell back = memory(r->amx, frm + 4);
+		if (isStub(r->amx, back)) sample.address = r->cip; // amx->cip when it started
+		else if (back && code(r->amx, back - 8) == g_opcodes[CALL]) sample.address = target(r->amx, back);
+		else if (!back && r->index >= AMX_EXEC_MAIN) sample.address = publicAddress(r->amx, r->index);
+		else return;
+		sample.kind = Sample::FUNCTION;
+	}
+}
+
+// Where a loaded .so or .dll starts and ends.
+#ifdef _WIN32
+static bool moduleRange(void *address, uintptr_t &from, uintptr_t &to) {
+	HMODULE module;
+	if (!address || !GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)address, &module)) return false;
+	from = (uintptr_t)module;
+	to = from + ((const IMAGE_NT_HEADERS *)(from + ((const IMAGE_DOS_HEADER *)from)->e_lfanew))->OptionalHeader.SizeOfImage;
+	return true;
+}
+#else
+static bool moduleRange(void *address, uintptr_t &from, uintptr_t &to) {
+	uintptr_t range[3] = { (uintptr_t)address };
+	const bool found = dl_iterate_phdr([](dl_phdr_info *info, size_t, void *data) {
+		uintptr_t *range = (uintptr_t *)data, from = ~(uintptr_t)0, to = 0;
+		for (int i = 0; i < info->dlpi_phnum; i++) {
+			const auto &h = info->dlpi_phdr[i];
+			if (h.p_type != PT_LOAD) continue;
+			from = std::min(from, (uintptr_t)(info->dlpi_addr + h.p_vaddr));
+			to = std::max(to, (uintptr_t)(info->dlpi_addr + h.p_vaddr + h.p_memsz));
+		}
+		if (range[0] < from || range[0] >= to) return 0;
+		range[1] = from; range[2] = to;
+		return 1;
+	}, range) != 0;
+	from = range[1]; to = range[2];
+	return found;
+}
+#endif
+
+#ifndef _WIN32
+// Which machine code belongs to which function: the compiled script's file has a symbol for each one, called f and its address
+// in the .amx. Small functions that the compiler built into others have no code of their own.
+static void readSymbols(Script &s, const std::string &path, void *inside) {
+	uintptr_t offset = 0;
+	moduleAt(inside, &offset);
+	const unsigned char *base = (const unsigned char *)inside - offset;
+	FILE *f = fopen(path.c_str(), "rb");
+	if (!f) return;
+	std::error_code error;
+	std::vector<char> file((size_t)std::filesystem::file_size(path, error));
+	const bool complete = !error && fread(file.data(), 1, file.size(), f) == file.size() && file.size() > sizeof(Elf32_Ehdr);
+	fclose(f);
+	if (!complete) return;
+	const Elf32_Ehdr &e = *(const Elf32_Ehdr *)file.data();
+	auto within = [&](size_t from, size_t size) { return from <= file.size() && size <= file.size() - from; };
+	if (memcmp(e.e_ident, ELFMAG, SELFMAG) || e.e_shentsize != sizeof(Elf32_Shdr) || !within(e.e_shoff, e.e_shnum * sizeof(Elf32_Shdr))) return;
+	const Elf32_Shdr *sections = (const Elf32_Shdr *)&file[e.e_shoff];
+	const Elf32_Shdr &sectionNames = sections[e.e_shstrndx < e.e_shnum ? e.e_shstrndx : 0];
+	for (int i = 0; i < e.e_shnum; i++) { // the file could have been replaced since the server loaded it
+		const Elf32_Shdr &h = sections[i];
+		if ((h.sh_flags & SHF_EXECINSTR) && h.sh_type == SHT_PROGBITS && (!within(h.sh_offset, h.sh_size) || memcmp(&file[h.sh_offset], base + h.sh_addr, h.sh_size))) return;
+		if (!within(sectionNames.sh_offset, sectionNames.sh_size) || h.sh_name + 5 > sectionNames.sh_size || strncmp(&file[sectionNames.sh_offset + h.sh_name], ".plt", 4)) continue;
+		const uintptr_t from = (uintptr_t)base + h.sh_addr; // .plt, .plt.got, .plt.sec
+		s.linksFrom = s.linksFrom ? std::min(s.linksFrom, from) : from;
+		s.linksTo = std::max(s.linksTo, from + h.sh_size);
+	}
+	for (int i = 0; i < e.e_shnum; i++) {
+		const Elf32_Shdr &h = sections[i];
+		if (h.sh_type != SHT_SYMTAB || h.sh_link >= e.e_shnum || !within(h.sh_offset, h.sh_size)) continue;
+		const Elf32_Shdr &names = sections[h.sh_link];
+		if (!within(names.sh_offset, names.sh_size) || !names.sh_size || file[names.sh_offset + names.sh_size - 1]) continue;
+		const Elf32_Sym *symbols = (const Elf32_Sym *)&file[h.sh_offset];
+		for (size_t n = 0; n < h.sh_size / sizeof *symbols; n++) {
+			const Elf32_Sym &symbol = symbols[n];
+			if (ELF32_ST_TYPE(symbol.st_info) != STT_FUNC || !symbol.st_size || symbol.st_name >= names.sh_size) continue;
+			const char *name = &file[names.sh_offset + symbol.st_name]; // "_Z4f14cj", and maybe ".cold" or similar
+			unsigned length = 0, address = 0;
+			int read = 0;
+			if (sscanf(name, "_Z%uf%xj%n", &length, &address, &read) != 2 || !read || (name[read] && name[read] != '.')) continue;
+			s.compiled.push_back({ (uintptr_t)base + symbol.st_value, (uintptr_t)base + symbol.st_value + symbol.st_size, address });
+		}
+	}
+	std::sort(s.compiled.begin(), s.compiled.end(), [](const Script::Compiled &a, const Script::Compiled &b) { return a.from < b.from; });
+}
+#endif
+static void readCompiled(Script &s) {
+	if (s.compiledFor == (const void *)s.amx->callback) return;
+	s.ready = false;
+	s.compiledFor = (const void *)s.amx->callback;
+	s.compiled.clear();
+	s.linksFrom = s.linksTo = 0;
+	void *inside = (void *)s.amx->callback;
+	std::string path = compiledFile(s.amx);
+#ifndef _WIN32
+	if (path.empty() && !s.name.empty()) { // the crashdetect plugin answers the native calls itself, so look for the file's name
+		const std::string file = "scripts/" + s.name + ".so";
+		std::pair<const std::string *, void *> search = { &file, nullptr };
+		dl_iterate_phdr([](dl_phdr_info *info, size_t, void *data) {
+			auto &search = *(std::pair<const std::string *, void *> *)data;
+			const size_t length = strlen(info->dlpi_name), wanted = search.first->size();
+			if (length < wanted || *search.first != info->dlpi_name + length - wanted) return 0;
+			search.second = (void *)(info->dlpi_addr + info->dlpi_phdr[0].p_vaddr);
+			return 1;
+		}, &search);
+		if (search.second) { inside = search.second; path = moduleAt(inside); }
+	}
+#endif
+	if (path.empty() || !moduleRange(inside, s.moduleFrom, s.moduleTo)) return;
+#ifndef _WIN32
+	readSymbols(s, path, inside);
+#endif
+	s.ready = true;
+}
+
+struct Profile {
+	int seconds = 0; // 0: no profile
+	bool started = false;
+	std::atomic<bool> stop{ false }, finished{ false };
+	std::thread thread;
+	double total = 0, busy = 0, unknown = 0; // in seconds
+	int samples = 0;
+	std::map<std::pair<Script *, int>, double> callbacks, natives;
+	std::map<std::pair<Script *, ucell>, double> functions;
+	std::map<std::string, double> callbackNames, nativeNames, functionNames; // the same, once the script is gone or the profile ends
+};
+static Profile g_profile;
+
+static int nativeIndexBefore(Script &s, ucell cip) {
+	auto call = std::lower_bound(s.natives.begin(), s.natives.end(), std::make_pair(cip, -1));
+	return call == s.natives.end() || call->first != cip ? -1 : call->second;
+}
+static void count(const Sample &sample, double time) {
+	Profile &p = g_profile;
+	p.total += time;
+	p.samples++;
+	if (sample.kind == Sample::IDLE) return;
+	p.busy += time;
+	for (int i = 0; i < sample.callbacks; i++) {
+		bool again = false; // one that runs inside itself
+		for (int j = 0; j < i; j++) again = again || (sample.callback[j].script == sample.callback[i].script && sample.callback[j].index == sample.callback[i].index);
+		if (!again && sample.callback[i].script) p.callbacks[{ sample.callback[i].script, sample.callback[i].index }] += time;
+	}
+	if (sample.kind == Sample::UNKNOWN || !isCode(sample.script->amx, sample.address)) { p.unknown += time; return; }
+	Script &s = *sample.script;
+	p.functions[{ &s, functionAt(s, sample.kind == Sample::NATIVE ? sample.address - 4 : sample.address) }] += time;
+	const int native = sample.kind == Sample::NATIVE ? nativeIndexBefore(s, sample.address) : -1;
+	if (native >= 0) p.natives[{ &s, native }] += time;
+}
+// Replaces a script's addresses by names.
+static void nameResults(Script &s) {
+	Profile &p = g_profile;
+	auto move = [&](auto &from, std::map<std::string, double> &to, auto name) {
+		for (auto i = from.begin(); i != from.end();) {
+			if (i->first.first != &s) { ++i; continue; }
+			to[name(i->first.second)] += i->second;
+			i = from.erase(i);
+		}
+	};
+	move(p.callbacks, p.callbackNames, [&](int index) { return callback(s.amx, index) + " in " + nameOf(s); });
+	move(p.natives, p.nativeNames, [&](int index) {
+		const char *name = nameAt(s.amx, header(s.amx)->natives, header(s.amx)->libraries, index);
+		return std::string(name ? name : "unknown");
+	});
+	move(p.functions, p.functionNames, [&](ucell start) {
+		const AMX_HEADER &h = *header(s.amx);
+		std::string name;
+		for (const DebugSymbol *v : s.symbols) if (v->ident == FUNCTION && v->start <= start && v->end > start) name = v->name;
+		for (int i = 0; name.empty() && h.defsize && i < (h.natives - h.publics) / h.defsize; i++) if (publicAddress(s.amx, i) == start) name = callback(s.amx, i);
+		if (name.empty() && start == (ucell)h.cip) name = "main";
+		if (name.empty()) return "functions without a name in " + nameOf(s) + " (compile it with -d2 or -d3 to see them)";
+		std::string place = placeIn(s, start);
+		place = place.substr(0, place.find_first_of("-,"));
+		return name + " in " + nameOf(s) + (place.empty() ? "" : " (" + place + ")");
+	});
+}
+static void printResults(const char *title, const std::map<std::string, double> &results, size_t most) {
+	std::vector<std::pair<double, std::string>> sorted;
+	for (auto &r : results) sorted.push_back({ r.second, r.first });
+	std::sort(sorted.rbegin(), sorted.rend());
+	if (sorted.empty()) return;
+	logLine("  %s", title);
+	size_t shown = 0;
+	double rest = 0;
+	for (auto &r : sorted) {
+		if (shown < most && r.first >= g_profile.busy * 0.001) {
+			logLine("  %9.1f ms %5.1f%%  %s", r.first * 1000, r.first * 100 / g_profile.busy, r.second.c_str());
+			shown++;
+		} else rest += r.first;
+	}
+	if (shown < sorted.size()) logLine("    ... and %d with less", (int)(sorted.size() - shown));
+}
+
+#ifdef _WIN32
+static HANDLE g_mainThread;
+static bool prepareSampling() {
+	if (!g_mainThread && !DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_mainThread, 0, FALSE, DUPLICATE_SAME_ACCESS)) return false;
+	g_stackTop = __readfsdword(4);
+	g_execTo = g_execFrom + 8192; // about its size
+	int n = 0;
+	for (const char *name : { "ucrtbase.dll", "msvcrt.dll" }) { moduleRange(GetModuleHandleA(name), g_library[n].from, g_library[n].to); n++; }
+	return true;
+}
+// Nothing in here may wait for a lock while the main thread is stopped, it could have it.
+static bool takeSample(Sample &sample) {
+	CONTEXT context;
+	context.ContextFlags = CONTEXT_CONTROL;
+	if (SuspendThread(g_mainThread) == (DWORD)-1) return false;
+	const bool ok = GetThreadContext(g_mainThread, &context) != 0;
+	if (ok) look(sample, context.Eip, context.Esp);
+	ResumeThread(g_mainThread);
+	return ok;
+}
+#else
+static pid_t g_mainThread;
+static int g_state = -1; // /proc/self/task/.../syscall
+static sem_t g_taken;
+static Sample g_sample;
+static std::atomic<bool> g_asked;
+static bool g_handler;
+
+static void onSample(int, siginfo_t *, void *context) {
+	if (!g_asked.exchange(false)) return; // not from us
+	const greg_t *registers = ((ucontext_t *)context)->uc_mcontext.gregs;
+	look(g_sample, registers[REG_EIP], registers[REG_ESP]);
+	sem_post(&g_taken); // one of the few things that are allowed here
+}
+static bool prepareSampling() {
+	g_mainThread = (pid_t)syscall(SYS_gettid);
+	pthread_attr_t attributes;
+	void *stack;
+	size_t size;
+	if (pthread_getattr_np(pthread_self(), &attributes)) return false;
+	pthread_attr_getstack(&attributes, &stack, &size);
+	pthread_attr_destroy(&attributes);
+	g_stackTop = (uintptr_t)stack + size;
+	Dl_info info;
+	const Elf32_Sym *symbol = nullptr;
+	if (!dladdr1((void *)g_execFrom, &info, (void **)&symbol, RTLD_DL_SYMENT) || !symbol) return false;
+	g_execTo = g_execFrom + symbol->st_size;
+	moduleRange(dlsym(RTLD_DEFAULT, "strtol"), g_library[0].from, g_library[0].to);
+	moduleRange(dlsym(RTLD_DEFAULT, "atan2f"), g_library[1].from, g_library[1].to);
+	if (g_state < 0) g_state = open(("/proc/self/task/" + std::to_string(g_mainThread) + "/syscall").c_str(), O_RDONLY | O_CLOEXEC);
+	char text;
+	if (g_state < 0 || pread(g_state, &text, 1, 0) != 1) { logLine("Can't make a profile: this system doesn't say what a thread is doing (/proc/self/task/.../syscall)"); return false; }
+	if (!g_handler) { // stays for good, because without one a late signal would end the server
+		struct sigaction action = {}, before;
+		sigaction(SIGPROF, nullptr, &before);
+		if (before.sa_handler != SIG_DFL && before.sa_handler != SIG_IGN) { logLine("Can't make a profile: something else in the server is making one"); return false; }
+		stack_t other;
+		if (!sigaltstack(nullptr, &other) && (other.ss_flags & SS_DISABLE)) { // the normal one still has what copyLeftover() reads
+			static char memory[64 * 1024];
+			other = {};
+			other.ss_sp = memory;
+			other.ss_size = sizeof memory;
+			sigaltstack(&other, nullptr);
+		}
+		sem_init(&g_taken, 0, 0);
+		action.sa_sigaction = onSample;
+		action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
+		if (sigaction(SIGPROF, &action, nullptr)) return false;
+		g_handler = true;
+	}
+	return true;
+}
+// Whether the main thread is waiting for something. This is the quickest way to ask: "running", or the number of the system
+// call it waits in. Quick matters, because until the signal arrives it can still start to wait.
+static bool waiting() {
+	char first = 0;
+	return pread(g_state, &first, 1, 0) != 1 || first != 'r';
+}
+static bool takeSample(Sample &sample) {
+	const Profiled *running = g_profiled.load();
+	look(sample, 0, 0);
+	if (sample.kind == Sample::IDLE) return true; // the server's own work is never interrupted
+	if (waiting()) return waiting() && g_profiled.load() == running; // else it went on in between
+	g_asked = true;
+	if (syscall(SYS_tgkill, getpid(), g_mainThread, SIGPROF)) return false;
+	timespec until;
+	clock_gettime(CLOCK_REALTIME, &until);
+	until.tv_sec += 2;
+	while (sem_timedwait(&g_taken, &until))
+		if (errno == ETIMEDOUT) {
+			if (g_asked.exchange(false)) return false; // it never arrived
+			until.tv_sec += 2;
+		}
+	if (g_sample.kind != Sample::IDLE) { sample = g_sample; return true; }
+	// The callback ended before the signal arrived. Without counting it, short ones would seem to take less time.
+	sample.kind = Sample::UNKNOWN;
+	if (!sample.callbacks || std::find(g_scripts.begin(), g_scripts.end(), sample.callback[0].script) == g_scripts.end()) return true;
+	AMX *amx = sample.callback[0].script->amx;
+	if (callback(amx, sample.callback[0].index) == "unknown" || sample.callback[0].index < AMX_EXEC_MAIN) return true;
+	sample.script = sample.callback[0].script;
+	sample.kind = Sample::FUNCTION;
+	sample.address = publicAddress(amx, sample.callback[0].index);
+	return true;
+}
+#endif
+
+static void profileThread() {
+	Profile &p = g_profile;
+	std::minstd_rand random((unsigned)__rdtsc());
+	std::uniform_int_distribution<int> pause(500, 1500); // not in step with timers
+	const auto start = Clock::now();
+	auto last = start;
+	while (!p.stop && last - start < std::chrono::seconds(p.seconds)) {
+		std::this_thread::sleep_for(std::chrono::microseconds(pause(random)));
+		std::lock_guard<std::mutex> lock(g_scriptsLock);
+		for (Script *s : g_scripts) readCompiled(*s);
+		Sample sample;
+		const bool ok = takeSample(sample);
+		const auto now = Clock::now();
+		if (!ok) continue; // its time goes to the next one
+		count(sample, std::chrono::duration<double>(now - last).count());
+		last = now;
+	}
+	p.finished = true;
+}
+static void endSampling() {
+	g_profile.stop = true;
+	if (g_profile.thread.joinable()) g_profile.thread.join();
+	g_exec = g_notProfiled;
+	if (g_reports && g_frm >= 0) calibrate(run, g_pri, g_frm);
+}
+static bool startProfile() {
+	Profile &p = g_profile;
+	g_execFrom = (uintptr_t)g_pawn->getAmxFunctions()[7];
+	if (!prepareSampling()) return false;
+	p.stop = p.finished = false;
+	p.total = p.busy = p.unknown = 0;
+	p.samples = 0;
+	p.callbackNames.clear(); p.nativeNames.clear(); p.functionNames.clear();
+	g_notProfiled = g_exec;
+	if (g_alone) {
+		g_measuring = true;
+		calibrate(profiledExec, g_livePri, g_liveFrm);
+		g_measuring = false;
+		g_exec = profiledExec;
+		if (g_reports) calibrate(run, g_pri, g_frm); // there is one more function in between now
+	} else g_exec = profiledExec;
+	p.started = true;
+	p.thread = std::thread(profileThread);
+	return true;
+}
+static void stopProfile() { // the server ends
+	if (!g_profile.started) return;
+	endSampling();
+	g_profile.started = false;
+	g_profile.seconds = 0;
+}
+static void finishProfile() {
+	Profile &p = g_profile;
+	endSampling();
+	for (Script *s : g_scripts) nameResults(*s);
+	logLine("Profile of %.0f s: scripts ran for %.1f ms, %.1f%% of the time", p.total, p.busy * 1000, p.total > 0 ? p.busy * 100 / p.total : 0);
+	printResults("Callbacks, with everything they call:", p.callbackNames, 15);
+	printResults("Functions, with the natives they call but not other functions:", p.functionNames, 25);
+	if (p.unknown >= p.busy * 0.001 && p.unknown > 0) logLine("  %9.1f ms %5.1f%%  function not known", p.unknown * 1000, p.unknown * 100 / p.busy);
+	printResults("Natives:", p.nativeNames, 15);
+	p.started = false;
+	p.seconds = 0;
 }
 
 // ---- Crashes ----
@@ -863,13 +1369,14 @@ static void watchCrashes() {
 }
 #endif
 
-struct CrashDetect final : IComponent, PawnEventHandler {
+struct CrashDetect final : IComponent, PawnEventHandler, ConsoleEventHandler, CoreEventHandler {
 	PROVIDE_UID(0x5B1D9E64C2A7F083);
-	bool active = false;
+	bool active = false, ticking = false;
+	IConsoleComponent *console = nullptr;
 	unsigned char *exec = nullptr; // amx_Exec
 
 	StringView componentName() const override { return "Script error and crash reports"; }
-	SemanticVersion componentVersion() const override { return SemanticVersion(0, 2, 0, 0); }
+	SemanticVersion componentVersion() const override { return SemanticVersion(0, 3, 0, 0); }
 	void onLoad(ICore *core) override { g_core = core; }
 
 	bool otherCrashdetect() { // it needs to be the first in amx_Exec, and prints the same errors
@@ -886,15 +1393,14 @@ struct CrashDetect final : IComponent, PawnEventHandler {
 		const float *part = config.getFloat("pawn2native.slow_callback_ms");
 		const double ms = whole ? *whole : part ? *part : 0;
 		g_reports = !wanted || *wanted;
-		if (!g_reports && !(ms > 0)) return;
 		g_pawn = components->queryComponent<IPawnComponent>();
 		if (!g_pawn) return;
 		const bool other = otherCrashdetect();
 		if (other && g_reports) {
 			logLine("The crashdetect plugin is installed too, so it does the reports. Remove it from legacy_plugins in config.json to use this one");
 			g_reports = false;
-			if (!(ms > 0)) return;
 		}
+		g_alone = !other;
 		exec = (unsigned char *)g_pawn->getAmxFunctions()[7]; // amx_Exec
 		AMX amx;
 		memset(&amx, 0, sizeof amx);
@@ -906,36 +1412,82 @@ struct CrashDetect final : IComponent, PawnEventHandler {
 		if (ms > 0) startClock(ms);
 		// Before the plugins load, so that the ones that hook it as well end up in front of this one. The crashdetect plugin
 		// doesn't work like that, so with it this waits for the first script.
-		if (!other && !install()) return;
+		// Without reports and the warning it is only needed for a profile.
+		if (g_reports || ms > 0) {
+			if (!other && !install()) return;
+		} else late = true;
 		if (g_reports) {
-			calibrate();
+			calibrate(run, g_pri, g_frm);
 			watchCrashes();
 		}
 		g_pawn->getEventDispatcher().addEventHandler(this);
 		active = true;
+		console = components->queryComponent<IConsoleComponent>();
+		if (console) console->getEventDispatcher().addEventHandler(this, EventPriority_Lowest); // a script's own command goes first
 	}
+	bool late = false;
 	bool install() {
-		g_exec = (ExecFn)hook(exec, g_limit ? (void *)timedHook : (void *)execHook);
+		g_exec = (ExecFn)hook(exec, g_limit ? (void *)timedHook : g_reports ? (void *)execHook : (void *)plainHook);
 		if (!g_exec) logLine("Can't work with this server version");
 		return g_exec;
 	}
 	void onAmxLoad(IPawnScript &script) override {
 		static bool tried;
-		if (!g_exec && !tried) { tried = true; install(); }
+		if (!g_exec && !tried && !late) { tried = true; install(); }
 		Script *s = new Script;
 		s->amx = script.GetAMX();
 		readCode(*s, s->amx->base + header(s->amx)->cod, g_opcodes);
 		identify(*s);
+		std::lock_guard<std::mutex> lock(g_scriptsLock);
 		g_scripts.push_back(s);
 	}
 	void onAmxUnload(IPawnScript &script) override {
 		if (Script *s = find(script.GetAMX())) {
+			std::lock_guard<std::mutex> lock(g_scriptsLock);
+			nameResults(*s);
 			g_scripts.erase(std::find(g_scripts.begin(), g_scripts.end(), s));
 			delete s;
 		}
 	}
-	void onFree(IComponent *component) override { if (component == g_pawn) { g_pawn = nullptr; active = false; } }
-	void free() override { if (active) g_pawn->getEventDispatcher().removeEventHandler(this); }
+	// A profile starts and ends between two ticks, when no script is running.
+	bool onConsoleText(StringView command, StringView parameters, const ConsoleCommandSenderData &sender) override {
+		if (command != StringView("profile")) return false;
+		const std::string wanted(parameters.data(), parameters.size());
+		const int seconds = atoi(wanted.c_str());
+		std::string answer;
+		if (wanted == "stop") {
+			answer = g_profile.seconds ? "Stopping the profile" : "No profile is running";
+			g_profile.stop = true;
+		} else if (seconds < 1 || seconds > 600) answer = "Usage: profile <seconds, 1 to 600>, or profile stop";
+		else if (g_profile.seconds) answer = "A profile is running already. \"profile stop\" ends it";
+		else {
+			g_profile.seconds = seconds;
+			g_profile.stop = false;
+			if (!ticking) ticking = g_core->getEventDispatcher().addEventHandler(this);
+			answer = "Profiling the scripts for " + std::to_string(seconds) + " s, the result will be in the server log";
+		}
+		if (sender.sender == ConsoleCommandSender::Console) logLine("%s", answer.c_str());
+		else console->sendMessage(sender, "[crashdetect] " + answer);
+		return true;
+	}
+	void onConsoleCommandListRequest(FlatHashSet<StringView> &commands) override { commands.emplace("profile"); }
+	void onTick(Microseconds, TimePoint) override {
+		if (UNLIKELY(g_profile.seconds)) {
+			if (!g_profile.started) {
+				if ((!g_exec && !install()) || !startProfile()) g_profile.seconds = 0;
+			} else if (g_profile.finished) finishProfile();
+		}
+	}
+	void onFree(IComponent *component) override {
+		if (component == g_pawn) { stopProfile(); g_pawn = nullptr; active = false; }
+		if (component == console) console = nullptr;
+	}
+	void free() override {
+		stopProfile();
+		if (active) g_pawn->getEventDispatcher().removeEventHandler(this);
+		if (console) console->getEventDispatcher().removeEventHandler(this);
+		if (ticking) g_core->getEventDispatcher().removeEventHandler(this);
+	}
 	void reset() override {}
 };
 COMPONENT_ENTRY_POINT() {
