@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Make a copy of an .amx whose compiled functions are wiped, to prove the component runs them.
 
-Usage: python3 hollow.py in.amx out.amx
+Usage: python3 hollow.py in.amx out.amx [--pauses=native,native]
 Data, publics and natives stay. Every wiped function stops the script with error 26 if the
 interpreter ever runs it. Functions the component leaves interpreted stay.
 Also used to pack the script into the component. Does not change the input.
@@ -9,7 +9,7 @@ Also used to pack the script into the component. Does not change the input.
 import struct
 import sys
 
-from amx2cpp import Amx, analyse, moves_heap, redirect_size, rewrites_itself
+from amx2cpp import Amx, analyse, moves_heap, read_pauses, redirect_size, rewrites_itself
 
 HALT, NOP, ERROR = 120, 134, 26
 
@@ -33,6 +33,7 @@ def compact(cells):
 def main():
     src, dst = sys.argv[1:3]
     amx = Amx(src)
+    read_pauses(sys.argv)
     if rewrites_itself(amx):
         sys.exit("--embed does not work with YSI: it reads and rewrites the Pawn code while the script starts. Build without it")
     ins, funcs, _, _, _, size, calls, reason, reach, threads = analyse(amx)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Proof of concept: translate a compiled Pawn .amx (file version 8, 32-bit cells) to C++.
 
-Usage: python3 amx2cpp.py in.amx out.cpp [--slow-maths] [--windows]
+Usage: python3 amx2cpp.py in.amx out.cpp [--slow-maths] [--windows] [--pauses=native,native]
 
 Every Pawn function becomes one C++ function. Globals, stack and heap stay in one
 AMX-style memory block (D), so all addresses mean the same as in the interpreter.
@@ -115,6 +115,19 @@ YIELDS = re.compile(r"^(task_(wait|detach|detach_bound)|wait_(ms|ticks)|thread_(
                     r"amx_(alloc|commit|fork|fork_end|free|parallel_begin|parallel_end|tailcall))$")
 # Of those, the ones that only wait, change the thread or fork. A function that calls one runs compiled until it pauses, the rest of it as Pawn.
 WAITS = re.compile(r"^(task_(wait|detach|detach_bound)|wait_(ms|ticks)|thread_(attach|detach|fix|sync)|amx_(commit|fork|fork_end))$")
+OTHER_PAUSES = set()  # natives of other plugins that wait, from --pauses
+
+
+def read_pauses(argv):
+    OTHER_PAUSES.update(n for o in argv if o.startswith("--pauses=") for n in o[9:].split(",") if n)
+
+
+def yields(native):
+    return native in OTHER_PAUSES or YIELDS.match(native)
+
+
+def waits(native):
+    return native in OTHER_PAUSES or WAITS.match(native)
 
 
 # g++ -O2 is very slow on thousands of checks in a row (44 s for 7600). A function without loops that has this many goes
@@ -189,7 +202,7 @@ def blocker(amx, name, args):
     """Why this instruction keeps its function in the interpreter, or None."""
     if name in ("sysreq.c", "sysreq.n"):
         nat = amx.natives[args[0]][0]
-        return nat if YIELDS.match(nat) and not WAITS.match(nat) else None
+        return nat if yields(nat) and not waits(nat) else None
     if name == "halt" and args[0] == 0:
         return "stops the script without an error"
     if name == "lctrl" and args[0] in (254, 255):
@@ -290,7 +303,7 @@ def resumes(amx, body, tables, end, reach=None):
         return False
     for i, (a, name, args) in enumerate(body):
         if name in ("sysreq.c", "sysreq.n"):
-            stops = not reach or YIELDS.match(amx.natives[args[0]][0])
+            stops = not reach or yields(amx.natives[args[0]][0])
         elif name == "call":
             stops = not reach or args[0] in reach
         else:
@@ -303,8 +316,9 @@ def resumes(amx, body, tables, end, reach=None):
 
 def resume_points(amx, body, reach):
     """Where compiled code can go on after a pause: behind each instruction that is expected to pause, or that called a function
-    which did. Not after "sysreq.n", the interpreter leaves a wrong stack pointer behind when that pauses."""
-    return [a + 8 for a, name, args in body if name == "sysreq.c" and YIELDS.match(amx.natives[args[0]][0]) or
+    which did. Not after "sysreq.n" (-O2): the interpreter leaves a wrong stack
+    pointer behind when that pauses, so such a script crashes as Pawn too."""
+    return [a + 8 for a, name, args in body if name == "sysreq.c" and yields(amx.natives[args[0]][0]) or
             name == "call" and args[0] in reach or name == "halt" and args[0] == 12]
 
 
@@ -483,7 +497,7 @@ def analyse(amx):
         if f not in reason and hit is not None:
             reason[f] = f"{direct[hit]} {hit:#x}"
     # Functions that can be on the stack when the script pauses. Each has to be able to continue in Pawn.
-    reach = {f for f, body in funcs if any(name in ("sysreq.c", "sysreq.n") and YIELDS.match(amx.natives[args[0]][0]) or
+    reach = {f for f, body in funcs if any(name in ("sysreq.c", "sysreq.n") and yields(amx.natives[args[0]][0]) or
                                            name == "halt" and args[0] == 12 for _, name, args in body)}
     grew = True
     while grew:
@@ -527,6 +541,10 @@ def main():
     windows = "--windows" in sys.argv
     plugin = "--plugin" in sys.argv  # leaves out the script's data, which only tests/host.cpp needs
     amx = Amx(src)
+    read_pauses(sys.argv)
+    unused = OTHER_PAUSES - {n for n, _ in amx.natives}
+    if unused:
+        print(f"--pauses: the script doesn't call {', '.join(sorted(unused))}")
     ins, funcs, tables, stubs, starts, size, calls, reason, reach, threads = analyse(amx)
     out = ['#include "runtime.h"']
     w = out.append

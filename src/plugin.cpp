@@ -272,6 +272,37 @@ static void mark_changed() {
 	logprintf("[pawn2native] " SCRIPT_NAME ": a library changed %d functions while the script started ('%s'). With the functions that call them, %d now run as Pawn",
 		changed, ENTRIES[first].name, marked);
 }
+static bool g_copy;      // the script that runs is a copy, see Switched
+static bool g_interrupt; // the thread that runs compiled code can be stopped anywhere, see Switched
+
+// After a pause everything about the running functions is on the script's stack. So the innermost one goes on behind its
+// pause, then the one that called it behind that call, and so on, until one has to continue in the interpreter.
+static const PointDef *point(ucell at) {
+	int low = 0, high = POINT_COUNT;
+	while (low < high) { const int mid = (low + high) / 2; if (POINTS[mid].at < at) low = mid + 1; else high = mid; }
+	const int i = entry_at(at);
+	return low < POINT_COUNT && POINTS[low].at == at && !CHANGED[i] && (PURE[i] || !(g_copy || (g_interrupt && this_thread() != g_thread))) ? &POINTS[low] : nullptr;
+}
+static NativeDef *natives_of(AMX *amx) { return (NativeDef *)(amx->base + ((const cell *)amx->base)[9]); }
+// A native paused that nobody said does that.
+static void suggest(AMX *amx, bool failed) {
+	static bool done;
+	const ucell at = (ucell)amx->cip;
+	const int entry = entry_at(at);
+	if (done || IMG.sysreq_n || g_copy || this_thread() != g_thread || CHANGED[entry] || point(at)) return;
+	const char *name = nullptr;
+	if (!script_image || RESUMES[entry] == 2) { // else its Pawn code isn't there
+		const ucell operand = *(const ucell *)(g_code + at - 4);
+		const cell *h = (const cell *)(amx->base + 36); // natives libraries
+		const NativeDef *natives = natives_of(amx);
+		for (int i = 0; i < (h[1] - h[0]) / 8 && !name; i++)
+			if (operand == (ucell)i || operand == (ucell)natives[i].fn) name = (const char *)amx->base + natives[i].name;
+		if (!name) return;
+	}
+	done = true;
+	if (failed) logprintf("[pawn2native] " SCRIPT_NAME ": compile with --pauses %s, so that it can pause", name ? name : "and the name of the native that pauses");
+	else logprintf("[pawn2native] " SCRIPT_NAME ": the native '%s' pauses the script, and the code after it runs as Pawn. Compile with --pauses %s to run that as C++ too", name, name);
+}
 static Regs run_pawn(ucell stk) { return interpret(g_pawn, stk); }
 
 static int callback(AMX *amx, cell index, cell *result, const cell *params) {
@@ -323,6 +354,7 @@ static int callback(AMX *amx, cell index, cell *result, const cell *params) {
 		}
 		if (why || !hand_over(err, base)) {
 			logprintf("[pawn2native] " SCRIPT_NAME ": '%s' tried to pause, but '%s' can't continue in Pawn", entry.name, why ? why : "it");
+			if (err == PAUSED) suggest(amx, true);
 			err = amx->error = GENERAL;
 			g_where.at = 0;
 		} else {
@@ -349,11 +381,13 @@ static int stopped(AMX *amx, int err, const char *name, ucell base, cell reset_s
 			if (err == SLEEPS) { // the "sleep" itself is still to come
 				amx->cip = (cell)g_where.at; amx->frm = (cell)g_where.frm; amx->stk = (cell)g_where.stk; amx->hea = (cell)HEA;
 			}
+			else suggest(amx, false);
 			amx->pri = (cell)g_where.pri; amx->alt = 0;
 			amx->reset_stk = reset_stk; amx->reset_hea = reset_hea;
 			return err == SLEEPS ? DIRECT_CONTINUE : SLEEP;
 		}
 		logprintf("[pawn2native] " SCRIPT_NAME ": '%s' tried to pause, but '%s' can't continue in Pawn", name, why);
+		if (err == PAUSED) suggest(amx, true);
 		err = amx->error = GENERAL;
 		g_where.at = 0;
 	}
@@ -375,17 +409,6 @@ static int finished(AMX *amx, int *result, cell pri, cell alt, cell frm, cell st
 	return 0;
 }
 
-static bool g_copy;      // the script that runs is a copy, see Switched
-static bool g_interrupt; // the thread that runs compiled code can be stopped anywhere, see Switched
-
-// After a pause everything about the running functions is on the script's stack. So the innermost one goes on behind its
-// pause, then the one that called it behind that call, and so on, until one has to continue in the interpreter.
-static const PointDef *point(ucell at) {
-	int low = 0, high = POINT_COUNT;
-	while (low < high) { const int mid = (low + high) / 2; if (POINTS[mid].at < at) low = mid + 1; else high = mid; }
-	const int i = entry_at(at);
-	return low < POINT_COUNT && POINTS[low].at == at && !CHANGED[i] && (PURE[i] || !(g_copy || (g_interrupt && this_thread() != g_thread))) ? &POINTS[low] : nullptr;
-}
 // Between thread_detach and thread_attach, PawnPlus continues the script on a thread of its own. It never runs a script on two
 // threads at once: the main thread waits until the other one is done, or waits for a native itself. So the variables here can
 // be shared, but the natives have to go through the callback that PawnPlus gives the script there. With sync_interrupt it can
@@ -396,7 +419,6 @@ static AmxCallback g_thread_callback; // from PawnPlus
 static unsigned long g_compiled_on;   // the thread that may run compiled code
 static cell g_paused_at;              // where it paused last
 static volatile unsigned long g_busy; // the thread that is running compiled code
-static NativeDef *natives_of(AMX *amx) { return (NativeDef *)(amx->base + ((const cell *)amx->base)[9]); }
 static inline void barrier() { __asm__ volatile("" ::: "memory"); }
 // When PawnPlus stops the thread, it only keeps the heap and stack up to where the AMX says they are, which is where they were
 // in the last native. Callbacks overwrite the rest. So in between, the AMX says that much more is in use.

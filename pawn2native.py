@@ -68,6 +68,8 @@ def main():
                    help="call all maths natives instead of building them in, for scripts with a hook on one of them")
     p.add_argument("--no-inline-floats", action="store_true", help=argparse.SUPPRESS)  # these two are from before --slow-maths
     p.add_argument("--fast-maths", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--pauses", metavar="NATIVES", help="natives of plugins that pause the script (A,B). The code after them then runs compiled too. "
+                   "Those of PawnPlus are known already, and others are named in the server log")
     p.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) * 3 // 4))
     p.add_argument("--sdk", type=Path, default=os.environ.get("SDK", near / "external/sdk"))
     p.add_argument("--amx-headers", type=Path, default=os.environ.get("AMXH", near / "src/legacy/SampSharp/includes/sdk"))
@@ -171,9 +173,11 @@ def script(a, tmp):
     if folder.name in ("gamemodes", "filterscripts"):
         folder = folder.parent / "scripts"
     out = a.output or folder / f"{name}{'.dll' if windows else '.so'}"
-    maths = [o for o, on in (("--slow-maths", a.slow_maths), ("--no-inline-floats", a.no_inline_floats), ("--fast-maths", a.fast_maths)) if on]
+    options = [o for o, on in (("--slow-maths", a.slow_maths), ("--no-inline-floats", a.no_inline_floats), ("--fast-maths", a.fast_maths)) if on]
+    if a.pauses:
+        options.append("--pauses=" + ",".join(sorted(set(a.pauses.replace(" ", "").split(",")))))
     # Builds that differ in more than the script's contents can run at the same time, so they don't share a folder.
-    unique = zlib.crc32(repr((str(a.amx.resolve()), a.embed, maths)).encode())
+    unique = zlib.crc32(repr((str(a.amx.resolve()), a.embed, options)).encode())
     work = a.work or tmp / f"scripts-{a.target}" / f"{re.sub(r'[^!-~]', '_', name)}-{unique:08x}"
     work.mkdir(parents=True, exist_ok=True)
     # The loader compares this with the .amx the server loads. Debug information after the script doesn't count.
@@ -183,12 +187,12 @@ def script(a, tmp):
 
     # Translate and compile, unless nothing changed since last time.
     parts = [SRC / f for f in ("amx2cpp.py", "runtime.h")]
-    key = hashlib.sha256(b"".join(f.read_bytes() for f in [a.amx] + parts) + repr((gxx, flags, maths, PACKED and str(HERE))).encode())
+    key = hashlib.sha256(b"".join(f.read_bytes() for f in [a.amx] + parts) + repr((gxx, flags, options, PACKED and str(HERE))).encode())
     keyfile = work / "key"
     if not keyfile.exists() or keyfile.read_text() != key.hexdigest():
         for f in [*work.glob("gen*"), keyfile]:
             f.unlink(missing_ok=True)
-        extra = maths + ["--windows"] * windows
+        extra = options + ["--windows"] * windows
         print(run(sys.executable, "-B", SRC / "amx2cpp.py", a.amx, work / "gen.cpp", "--plugin", *extra), end="")
         sources = sorted(work.glob("gen*.cpp"), key=lambda f: -f.stat().st_size)
         print(f"compiling {len(sources)} parts...", flush=True)
@@ -202,7 +206,7 @@ def script(a, tmp):
     objects.append(work / "plugin.o")
     image = work / "image.amx" if a.embed else None
     if image:
-        print(run(sys.executable, "-B", SRC / "hollow.py", a.amx, image), end="")
+        print(run(sys.executable, "-B", SRC / "hollow.py", a.amx, image, *options), end="")
     if windows:
         return link_dll(gxx, out, work, objects, image, not maths or "--fast-maths" in maths)
     asm = ('.section .rodata\n.balign 16\n.globl script_image\n.hidden script_image\nscript_image:\n'

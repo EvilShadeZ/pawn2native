@@ -56,7 +56,7 @@ python3 pawn2native.py --loader path/to/server/components/pawn2native-loader.so
 | `tests/reports.py`, `tests/mistakes.pwn`, `tests/dropin.pwn` | what that component reports, for Pawn and compiled scripts |
 | `tests/api_version.py` | fails when the part shared by loader and scripts changes without a new version number |
 | `tests/ysi_tests/` | YSI 5 scripts that check every answer, `run.py` there runs them as Pawn and compiled |
-| `tests/run-legacy.sh` | legacy plugins: PawnPlus threads and forks, pp_foreach, pp_hooks, streamer, and a crash with crashdetect. Linux only |
+| `tests/run-legacy.sh` | legacy plugins: PawnPlus threads and forks, a pausing native, pp_foreach, pp_hooks, streamer, and a crash with crashdetect. Linux only |
 | `tests/bench.pwn`, `tests/bench-maths.pwn` | the speed tests on the wiki |
 | `tests/run-gamemode.sh` | runs a real gamemode with no network and a fake database |
 
