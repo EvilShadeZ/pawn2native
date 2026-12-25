@@ -29,6 +29,9 @@ With `--embed`, the script is packed into the `.so` as well. The server can then
   `pawn2native.py` again, and the log says so.
 - With `--embed` and an empty script, the loader looks for the `.amx` with the same name in `gamemodes` and `filterscripts`.
   If it is newer than the compiled script and different, it runs that one instead.
+- `--fast-maths` also builds simple maths natives into the script instead of calling them: `floatsqroot`, `floatabs`,
+  `floatround`, `floatsin`, `floatcos`, `floattan`, `asin`, `acos`, `atan`, `atan2`, `min`, `max` and `clamp`. The results are the same
+  as in Pawn. If a plugin or library hooks one of these, build without it: the hook would be skipped.
 - To stop using a compiled script, move its file out of the folder and restart.
 
 ## Needs

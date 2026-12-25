@@ -57,6 +57,8 @@ def main():
     p.add_argument("--name", help="name in the server log (default: the script's file name)")
     p.add_argument("--work", type=Path, help="folder for intermediate files, reused to skip unchanged work")
     p.add_argument("--no-inline-floats", action="store_true", help="call float natives instead of building them in")
+    p.add_argument("--fast-maths", action="store_true",
+                   help="also build in the square root, sine, rounding, min, max and similar, with the same results")
     p.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) * 3 // 4))
     p.add_argument("--sdk", type=Path, default=os.environ.get("SDK", near / "external/sdk"))
     p.add_argument("--amx-headers", type=Path, default=os.environ.get("AMXH", near / "src/legacy/SampSharp/includes/sdk"))
@@ -108,8 +110,8 @@ def link(out, work, objects, asm=""):
     replace(new, out)
 
 
-def link_dll(gxx, out, work, objects, image):
-    """Uses only DLLs that every Windows has."""
+def link_dll(gxx, out, work, objects, image, maths):
+    """Uses only DLLs that every Windows has. For maths that is ucrtbase, like the server: msvcrt's results can differ."""
     if image:
         (work / "extra.s").write_text('.section .rdata,"dr"\n.balign 16\n.globl _script_image\n_script_image:\n'
                                       f'.incbin "{image.resolve().as_posix()}"\n')
@@ -118,7 +120,7 @@ def link_dll(gxx, out, work, objects, image):
     out = out.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     new = out.with_name(out.name + ".new")
-    run(gxx, "-m32", "-shared", "-nostdlib", "-s", *objects, "-lgcc", "-lmsvcrt", "-lkernel32", "-o", new)
+    run(gxx, "-m32", "-shared", "-nostdlib", "-s", *objects, "-lgcc", *["-lucrtbase"] * maths, "-lmsvcrt", "-lkernel32", "-o", new)
     replace(new, out)
 
 
@@ -149,7 +151,7 @@ def script(a, tmp):
         folder = folder.parent / "scripts"
     out = a.output or folder / f"{name}{'.dll' if windows else '.so'}"
     # Builds that differ in more than the script's contents can run at the same time, so they don't share a folder.
-    unique = zlib.crc32(repr((str(a.amx.resolve()), a.embed)).encode())
+    unique = zlib.crc32(repr((str(a.amx.resolve()), a.embed, a.fast_maths)).encode())
     work = a.work or tmp / f"scripts-{a.target}" / f"{name}-{unique:08x}"
     work.mkdir(parents=True, exist_ok=True)
     # The loader compares this with the .amx the server loads. Debug information after the script doesn't count.
@@ -159,12 +161,12 @@ def script(a, tmp):
 
     # Translate and compile, unless nothing changed since last time.
     parts = [SRC / f for f in ("amx2cpp.py", "runtime.h")]
-    key = hashlib.sha256(b"".join(f.read_bytes() for f in [a.amx] + parts) + repr((gxx, flags, a.no_inline_floats)).encode())
+    key = hashlib.sha256(b"".join(f.read_bytes() for f in [a.amx] + parts) + repr((gxx, flags, a.no_inline_floats, a.fast_maths)).encode())
     keyfile = work / "key"
     if not keyfile.exists() or keyfile.read_text() != key.hexdigest():
         for f in [*work.glob("gen*"), keyfile]:
             f.unlink(missing_ok=True)
-        extra = ["--no-inline-floats"] * a.no_inline_floats + ["--windows"] * windows
+        extra = ["--no-inline-floats"] * a.no_inline_floats + ["--fast-maths"] * a.fast_maths + ["--windows"] * windows
         print(run(sys.executable, "-B", SRC / "amx2cpp.py", a.amx, work / "gen.cpp", "--plugin", *extra), end="")
         sources = sorted(work.glob("gen*.cpp"), key=lambda f: -f.stat().st_size)
         print(f"compiling {len(sources)} parts...", flush=True)
@@ -180,7 +182,7 @@ def script(a, tmp):
     if image:
         print(run(sys.executable, "-B", SRC / "hollow.py", a.amx, image), end="")
     if windows:
-        return link_dll(gxx, out, work, objects, image)
+        return link_dll(gxx, out, work, objects, image, a.fast_maths)
     asm = ('.section .rodata\n.balign 16\n.globl script_image\n.hidden script_image\nscript_image:\n'
            f'.incbin "{image.resolve()}"\n') if image else ""
     link(out, work, objects, asm)

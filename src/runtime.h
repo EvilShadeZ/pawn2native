@@ -89,6 +89,40 @@ extern unsigned char HELD[]; // per entry: was on the stack of a paused script, 
 static inline float c2f(ucell c) { float f; memcpy(&f, &c, 4); return f; }
 static inline ucell f2c(float f) { ucell c; memcpy(&c, &f, 4); return c; }
 static inline ucell fcmp(float a, float b) { return a == b ? 0u : a > b ? 1u : ~0u; }
+// For --fast-maths. The compiler's own instructions, because C++ leaves the result for values that don't fit a cell open.
+typedef float Float4 __attribute__((vector_size(16)));
+typedef double Double2 __attribute__((vector_size(16)));
+static inline ucell fsqroot(ucell c) { return f2c(__builtin_ia32_sqrtss((Float4){c2f(c)})[0]); }
+static inline ucell fabsolute(ucell c) { return c2f(c) >= 0 ? c : c ^ 0x80000000u; } // so -0.0 stays, and NaN changes its sign
+static inline ucell clamp(ucell v, ucell low, ucell high) { return (cell)v < (cell)low ? low : (cell)v > (cell)high ? high : v; }
+static inline ucell fround(ucell c, ucell mode) { // 1 down, 2 up, 3 towards zero, anything else to nearest with halves up
+	const double x = mode - 1 < 3 ? (double)c2f(c) : (double)c2f(c) + .5;
+	const cell i = __builtin_ia32_cvttsd2si((Double2){x}); // cuts off the fraction
+	if (mode == 3 || i == (cell)0x80000000) return (ucell)i; // the second: NaN or too large, always this value
+	return (ucell)(mode == 2 ? i + (i < x) : i - (i > x));
+}
+// Sine and such come from the same library functions the server uses, called the way its compiler calls them: on Linux it
+// takes the result straight from the processor's 80-bit register, and the inverse ones there are the float versions.
+extern "C" {
+#define LIB __attribute__((const))
+#ifdef _WIN32
+LIB double lib_sin(double) __asm__("_sin"), lib_cos(double) __asm__("_cos"), lib_tan(double) __asm__("_tan");
+LIB double lib_asin(double) __asm__("_asin"), lib_acos(double) __asm__("_acos"), lib_atan(double) __asm__("_atan");
+LIB double lib_atan2(double, double) __asm__("_atan2");
+#else
+LIB long double lib_sin(double) __asm__("sin"), lib_cos(double) __asm__("cos"), lib_tan(double) __asm__("tan");
+LIB long double lib_asin(float) __asm__("asinf"), lib_acos(float) __asm__("acosf"), lib_atan(float) __asm__("atanf");
+LIB long double lib_atan2(float, float) __asm__("atan2f");
+// The version the server asks for. Newer ones differ (asin(2) has another sign) and don't exist on older systems.
+__asm__(".symver sin,sin@GLIBC_2.0\n.symver cos,cos@GLIBC_2.0\n.symver tan,tan@GLIBC_2.0\n.symver asinf,asinf@GLIBC_2.0\n"
+	".symver acosf,acosf@GLIBC_2.0\n.symver atanf,atanf@GLIBC_2.0\n.symver atan2f,atan2f@GLIBC_2.0");
+#endif
+}
+static inline float radians(ucell c, ucell mode) { // 1 degrees, 2 grades, anything else is radians already
+	const float a = c2f(c);
+	return mode == 1 ? (float)(a * 3.1415926535897932384626433832795 / 180.0) : mode == 2 ? (float)(a * 3.1415926535897932384626433832795 / 200.0) : a;
+}
+static inline ucell degrees(float a) { return f2c((float)(a * 180.f / 3.14159265358979323846)); }
 static inline ucell loadb(ucell a, ucell n) {
 	return n == 1 ? D[a] : n == 2 ? *(unsigned short *)(D + a) : M(a);
 }

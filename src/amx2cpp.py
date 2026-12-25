@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Proof of concept: translate a compiled Pawn .amx (file version 8, 32-bit cells) to C++.
 
-Usage: python3 amx2cpp.py in.amx out.cpp [--no-inline-floats] [--windows]
+Usage: python3 amx2cpp.py in.amx out.cpp [--no-inline-floats] [--fast-maths] [--windows]
 
 Every Pawn function becomes one C++ function. Globals, stack and heap stay in one
 AMX-style memory block (D), so all addresses mean the same as in the interpreter.
@@ -93,6 +93,19 @@ FLOAT_INLINE = {
     "floatdiv": "pri=f2c(c2f(M(stk+4))/c2f(M(stk+8)));",
     "float": "pri=f2c((float)(cell)M(stk+4));",
     "floatcmp": "pri=fcmp(c2f(M(stk+4)),c2f(M(stk+8)));",
+}
+# The same for --fast-maths, with the exact results of open.mp's own (amxfloat.c, amxcore.c, Scripting/Core/Natives.cpp).
+FAST_MATHS = {
+    "floatsqroot": "pri=fsqroot(M(stk+4));",
+    "floatabs": "pri=fabsolute(M(stk+4));",
+    "floatround": "pri=fround(M(stk+4),M(stk+8));",
+    **{f"float{f}": f"pri=f2c(lib_{f}(radians(M(stk+4),M(stk+8))));" for f in ("sin", "cos", "tan")},
+    **{f: f"pri=degrees(lib_{f}(c2f(M(stk+4))));" for f in ("asin", "acos", "atan")},
+    "atan2": "pri=degrees(lib_atan2(c2f(M(stk+4)),c2f(M(stk+8))));",
+    "min": "pri=(cell)M(stk+4)<=(cell)M(stk+8)?M(stk+4):M(stk+8);",
+    "max": "pri=(cell)M(stk+4)>=(cell)M(stk+8)?M(stk+4):M(stk+8);",
+    # a minimum above the maximum is a script error, the native reports it
+    "clamp": "if((cell)M(stk+8)>(cell)M(stk+12)) {call} else pri=clamp(M(stk+4),M(stk+8),M(stk+12));",
 }
 
 
@@ -455,7 +468,8 @@ def analyse(amx):
 
 def main():
     src, dst = sys.argv[1:3]
-    inline = "--no-inline-floats" not in sys.argv
+    fast = FAST_MATHS if "--fast-maths" in sys.argv else {}
+    inline = {**({} if "--no-inline-floats" in sys.argv else FLOAT_INLINE), **fast}
     windows = "--windows" in sys.argv
     plugin = "--plugin" in sys.argv  # leaves out the script's data, which only tests/host.cpp needs
     amx = Amx(src)
@@ -538,12 +552,11 @@ def main():
                 w(f"PUSH({a + 8}u); M(stk-4)=frm; {{ucell n={cnt}; Regs r=f{args[0]:x}(stk); pri=r.pri; alt=r.alt; stk+=8+n;}}")
             elif name == "sysreq.c":
                 nat = amx.natives[args[0]][0]
-                if inline and nat in FLOAT_INLINE:
-                    w(FLOAT_INLINE[nat])
-                else:
-                    w(f"pri=sysreq({args[0]},stk,frm,{a}u,{a + 8}u);")
+                w(inline.get(nat, "{call}").replace("{call}", f"pri=sysreq({args[0]},stk,frm,{a}u,{a + 8}u);"))
             elif name == "sysreq.n":
-                w(f"PUSH({args[1]}u); pri=sysreq({args[0]},stk,frm,{a}u,{a + 12}u); stk+={args[1]}u+4;")
+                nat = amx.natives[args[0]][0]
+                work = fast.get(nat, "{call}").replace("{call}", f"pri=sysreq({args[0]},stk,frm,{a}u,{a + 12}u);")
+                w(f"PUSH({args[1]}u); {work} stk+={args[1]}u+4;")
             elif name == "retn":
                 w("return {pri,alt};")
             elif name == "jump":

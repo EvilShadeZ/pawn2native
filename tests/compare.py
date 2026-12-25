@@ -22,7 +22,8 @@ EXT = ".dll" if WINDOWS else ".so"
 TESTS = {"test": ("hello from pawn", "before bad index"), "tricks": ("tricks start", "tricks end"),
          "rewrite": ("rewrite start", "before bad index"), "server": ("server start", "before bad index"),
          "errors": ("Bounds", "ERRORS done 1"),
-         "opcodes": ("opcodes start", "opcodes end"), "changes": ("changes start", "changes end")}
+         "opcodes": ("opcodes start", "opcodes end"), "changes": ("changes start", "changes end"),
+         "maths": ("maths start", "Native function failed")}
 
 
 def build(server, work, target):
@@ -38,7 +39,7 @@ def build(server, work, target):
             ext = ".dll" if target == "windows" else ".so"
             # Both at the same time, they must not get in each other's way.
             running = [subprocess.Popen([sys.executable, "-B", str(HERE.parent / "pawn2native.py"), str(work / f"{name}.amx"), "--target", target,
-                                         "-o", str(work / label / (name + ext))] + ["--embed"] * (label == "embed"),
+                                         "-o", str(work / label / (name + ext))] + ["--embed"] * (label == "embed") + ["--fast-maths"] * (name == "maths"),
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for label in ("plain", "embed")]
             for p in running:
                 out = p.communicate()[0]
