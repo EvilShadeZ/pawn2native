@@ -94,7 +94,9 @@ SmallCallbacks() for (new i; i < 1000; i++) gSink += CallLocalFunction("Small", 
 #define RUN(%0) { new best = cellmax; for (new t; t < 3; t++) { new n, s = GetTickCount(), e; do { for (new k; k < 20; k++) %0(); n += 20; e = GetTickCount() - s; } while (e < 150); new ns = floatround(float(e) * 1000000.0 / float(n)); if (ns < best) best = ns; } printf("BENCH %s %d", #%0, best); }
 
 main() {}
-public OnGameModeInit()
+public OnGameModeInit() return SetTimer("Measure", 200, false); // not while the server starts: compiled callbacks only start directly after that
+forward Measure();
+public Measure()
 {
 	for (new i; i < PLAYERS; i++) for (new k; k < 3; k++) gPlayer[i][k] = float((i * 7919 + k * 104729) % 3000);
 	for (new i; i < POINTS; i++) for (new k; k < 3; k++) gPoint[i][k] = float((i * 6101 + k * 15485) % 3000);
@@ -111,5 +113,4 @@ public OnGameModeInit()
 	RUN(Callbacks)
 	RUN(SmallCallbacks)
 	printf("BENCH done %d", gSink != 0);
-	return 1;
 }

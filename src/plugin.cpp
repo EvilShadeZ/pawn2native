@@ -6,6 +6,7 @@
 // No libc headers: this builds with -m32 without g++-multilib.
 #include "runtime.h"
 #include "script_api.h"
+#include "direct.h"
 #ifndef SCRIPT_NAME
 #define SCRIPT_NAME "script"
 #endif
@@ -19,6 +20,10 @@ static int g_error;
 static LogFn logprintf;
 static ExecFn g_exec;
 static unsigned char *g_code;
+static bool g_hooked; // the loader sends every amx_Exec to pawn2native_direct first
+static void *g_debug;  // the script's debug hook, normally
+static unsigned long g_thread;
+static ucell g_proc, g_sysreq; // these instructions as the server stores them
 static struct Where { ucell at, frm, pri; bool rerun; ucell stk; } g_where; // of the last error
 static ucell g_base, g_frame[3], *g_patched, g_original[2]; // see hand_over
 static ucell g_back, g_back_end, g_fail, g_fail_end; // the two stubs, normally where IMG says
@@ -43,6 +48,15 @@ extern "C" int __stdcall DllMainCRTStartup(void *, unsigned, void *) { return 1;
 #define EXPORT __attribute__((visibility("default")))
 #define HIDDEN __attribute__((visibility("hidden")))
 #endif
+static inline unsigned long this_thread() {
+	unsigned long id;
+#ifdef _WIN32
+	__asm__("movl %%fs:0x18, %0" : "=r"(id));
+#else
+	__asm__("movl %%gs:0, %0" : "=r"(id));
+#endif
+	return id;
+}
 #ifdef EMBED
 extern "C" HIDDEN const unsigned char script_image[];
 #else
@@ -85,22 +99,27 @@ static int entry_at(ucell at) {
 	return low;
 }
 static void restore_error();
-static bool hand_over(int err, ucell base) {
+// Makes sure that the instruction at g_where fails in the interpreter too. Not possible if its Pawn code isn't there.
+static bool fail_again(int err, ucell base) {
 	Where &w = g_where;
 	const PublicDef *f = nullptr;
 	for (int i = 0; i < ENTRY_COUNT && ENTRIES[i].addr <= w.at; i++) f = &ENTRIES[i];
 	if (f && err == 3 && w.at < f->end && f->end + 8 <= (f + 1 < ENTRIES + ENTRY_COUNT ? f[1].addr : IMG.code_size)) w.at = f->end;
-	const ucell cells = w.stk - 12; // over the local variables of the function that failed, or below the stack of one that sleeps
 	if (!w.rerun && HELD[entry_at(w.at)]) return false; // its Pawn code is in use, so leave it alone
 	auto stub = [&](ucell from, ucell to) { return from && w.at + 8 > from && w.at < to; };
-	if (!w.at || !g_fail || !f || !f->fn || w.at < f->end || stub(g_fail, g_fail_end) ||
-		stub(g_back, g_back_end) || (cell)cells < (cell)HEA + 8 || w.frm > base) return false;
+	if (!w.at || !f || !f->fn || w.at < f->end || stub(g_fail, g_fail_end) || stub(g_back, g_back_end) || w.frm > base) return false;
 	if (!w.rerun) {
 		restore_error(); // an error can stop several functions in a row, each in its own amx_Exec
 		ucell *c = (ucell *)(g_code + w.at);
 		g_patched = c; g_original[0] = c[0]; g_original[1] = c[1];
 		c[0] = *(ucell *)g_code; c[1] = (ucell)err; // every script starts with "halt 0"
 	}
+	return true;
+}
+static bool hand_over(int err, ucell base) {
+	Where &w = g_where;
+	const ucell cells = w.stk - 12; // over the local variables of the function that failed, or below the stack of one that sleeps
+	if (!g_fail || (cell)cells < (cell)HEA + 8 || !fail_again(err, base)) return false;
 	M(cells) = w.frm; M(cells + 4) = w.at; M(cells + 8) = 0;
 	g_base = base;
 	for (int i = 0; i < 3; i++) g_frame[i] = M(base + i * 4);
@@ -117,7 +136,7 @@ static const char *blocked(ucell at, ucell frm, ucell base) {
 		const PublicDef &e = ENTRIES[i];
 		auto here = [&](ucell stub) { return stub && stub >= e.addr && entry_at(stub) == i; };
 		if (RESUMES[i] < (script_image ? 2 : 1) || (e.fn && at < e.end) || here(g_back) || here(g_fail)) return e.name;
-		HELD[i] = true;
+		if (!g_hooked) HELD[i] = true; // else only when the interpreter really continues there, see hold()
 		if (frm >= base) break;
 	}
 	return nullptr;
@@ -253,6 +272,37 @@ static void mark_changed() {
 	logprintf("[pawn2native] " SCRIPT_NAME ": a library changed %d functions while the script started ('%s'). With the functions that call them, %d now run as Pawn",
 		changed, ENTRIES[first].name, marked);
 }
+static bool g_copy;      // the script that runs is a copy, see Switched
+static bool g_interrupt; // the thread that runs compiled code can be stopped anywhere, see Switched
+
+// After a pause everything about the running functions is on the script's stack. So the innermost one goes on behind its
+// pause, then the one that called it behind that call, and so on, until one has to continue in the interpreter.
+static const PointDef *point(ucell at) {
+	int low = 0, high = POINT_COUNT;
+	while (low < high) { const int mid = (low + high) / 2; if (POINTS[mid].at < at) low = mid + 1; else high = mid; }
+	const int i = entry_at(at);
+	return low < POINT_COUNT && POINTS[low].at == at && !CHANGED[i] && (PURE[i] || !(g_copy || (g_interrupt && this_thread() != g_thread))) ? &POINTS[low] : nullptr;
+}
+static NativeDef *natives_of(AMX *amx) { return (NativeDef *)(amx->base + ((const cell *)amx->base)[9]); }
+// A native paused that nobody said does that.
+static void suggest(AMX *amx, bool failed) {
+	static bool done;
+	const ucell at = (ucell)amx->cip;
+	const int entry = entry_at(at);
+	if (done || IMG.sysreq_n || g_copy || this_thread() != g_thread || CHANGED[entry] || point(at)) return;
+	const char *name = nullptr;
+	if (!script_image || RESUMES[entry] == 2) { // else its Pawn code isn't there
+		const ucell operand = *(const ucell *)(g_code + at - 4);
+		const cell *h = (const cell *)(amx->base + 36); // natives libraries
+		const NativeDef *natives = natives_of(amx);
+		for (int i = 0; i < (h[1] - h[0]) / 8 && !name; i++)
+			if (operand == (ucell)i || operand == (ucell)natives[i].fn) name = (const char *)amx->base + natives[i].name;
+		if (!name) return;
+	}
+	done = true;
+	if (failed) logprintf("[pawn2native] " SCRIPT_NAME ": compile with --pauses %s, so that it can pause", name ? name : "and the name of the native that pauses");
+	else logprintf("[pawn2native] " SCRIPT_NAME ": the native '%s' pauses the script, and the code after it runs as Pawn. Compile with --pauses %s to run that as C++ too", name, name);
+}
 static Regs run_pawn(ucell stk) { return interpret(g_pawn, stk); }
 
 static int callback(AMX *amx, cell index, cell *result, const cell *params) {
@@ -304,6 +354,7 @@ static int callback(AMX *amx, cell index, cell *result, const cell *params) {
 		}
 		if (why || !hand_over(err, base)) {
 			logprintf("[pawn2native] " SCRIPT_NAME ": '%s' tried to pause, but '%s' can't continue in Pawn", entry.name, why ? why : "it");
+			if (err == PAUSED) suggest(amx, true);
 			err = amx->error = GENERAL;
 			g_where.at = 0;
 		} else {
@@ -320,6 +371,280 @@ static int callback(AMX *amx, cell index, cell *result, const cell *params) {
 	// the function that called this one through a native such as CallLocalFunction.
 	amx->frm = frm; amx->cip = cip;
 	return 0;
+}
+
+// Compiled code stopped with an error or a pause, started by pawn2native_direct. base is the outermost frame that it knows.
+static int stopped(AMX *amx, int err, const char *name, ucell base, cell reset_stk, cell reset_hea) {
+	if (err >= PAUSED) {
+		const char *why = blocked((ucell)amx->cip, (ucell)amx->frm, base);
+		if (!why) {
+			if (err == SLEEPS) { // the "sleep" itself is still to come
+				amx->cip = (cell)g_where.at; amx->frm = (cell)g_where.frm; amx->stk = (cell)g_where.stk; amx->hea = (cell)HEA;
+			}
+			else suggest(amx, false);
+			amx->pri = (cell)g_where.pri; amx->alt = 0;
+			amx->reset_stk = reset_stk; amx->reset_hea = reset_hea;
+			return err == SLEEPS ? (int)DIRECT_CONTINUE : (int)SLEEP;
+		}
+		logprintf("[pawn2native] " SCRIPT_NAME ": '%s' tried to pause, but '%s' can't continue in Pawn", name, why);
+		if (err == PAUSED) suggest(amx, true);
+		err = amx->error = GENERAL;
+		g_where.at = 0;
+	}
+	logprintf("[pawn2native] " SCRIPT_NAME ": '%s' stopped with error %d", name, err);
+	// The interpreter only needs a valid stack to report the error.
+	if (reset_hea < amx->hlw || reset_hea + 64 > (cell)base || !fail_again(err, base)) {
+		amx->stk = reset_stk; amx->hea = reset_hea;
+		return err;
+	}
+	amx->cip = (cell)g_where.at; amx->frm = (cell)g_where.frm; amx->pri = (cell)g_where.pri; amx->alt = 0;
+	amx->stk = (cell)base; amx->hea = reset_hea;
+	amx->reset_stk = reset_stk; amx->reset_hea = reset_hea;
+	return DIRECT_CONTINUE;
+}
+static int finished(AMX *amx, int *result, cell pri, cell alt, cell frm, cell stk, cell hea) { // returned to the "halt 0" at the start
+	amx->stk = stk; amx->hea = hea;
+	amx->frm = frm; amx->cip = 8; amx->pri = pri; amx->alt = alt;
+	if (result) *result = pri;
+	return 0;
+}
+
+// Between thread_detach and thread_attach, PawnPlus continues the script on a thread of its own. It never runs a script on two
+// threads at once: the main thread waits until the other one is done, or waits for a native itself. So the variables here can
+// be shared, but the natives have to go through the callback that PawnPlus gives the script there. With sync_interrupt it can
+// also stop the thread anywhere to run something else in between, see Switched.
+static AmxCallback g_main_callback;   // g_previous and the natives of the main thread
+static NativeDef *g_main_natives;
+static AmxCallback g_thread_callback; // from PawnPlus
+static unsigned long g_compiled_on;   // the thread that may run compiled code
+static cell g_paused_at;              // where it paused last
+static volatile unsigned long g_busy; // the thread that is running compiled code
+static inline void barrier() { __asm__ volatile("" ::: "memory"); }
+// When PawnPlus stops the thread, it only keeps the heap and stack up to where the AMX says they are, which is where they were
+// in the last native. Callbacks overwrite the rest. So in between, the AMX says that much more is in use.
+static void cover(AMX *amx, ucell stk) {
+	const ucell middle = (HEA + (stk - HEA) / 2) & ~3u, most = 65536;
+	if ((cell)(stk - HEA) < 1024) return;
+	amx->hea = (cell)(middle - HEA > most ? HEA + most : middle);
+	amx->stk = (cell)(stk - middle > most ? stk - most : middle + 128); // amx_Push needs some room
+}
+static int on_thread(AMX *amx, cell index, cell *result, const cell *params) {
+	const ucell stk = (ucell)amx->stk;
+	// The main thread can run this script in the meantime.
+	g_previous = g_main_callback; NATIVE_TABLE = g_main_natives;
+	amx->callback = g_thread_callback;
+	const int err = amx->callback(amx, index, result, params);
+	g_thread_callback = amx->callback;
+	amx->callback = callback;
+	g_previous = on_thread; NATIVE_TABLE = THREAD_TABLE;
+	if (g_interrupt && !err) cover(amx, stk);
+	return err;
+}
+static cell thread_native(AMX *amx, const cell *params) { // compiled code calls a native
+	const ucell operand = *(const ucell *)(g_code + amx->cip - (IMG.sysreq_n ? 8 : 4));
+	int index = (int)operand;
+	if (operand >= (ucell)THREAD_NATIVES) // the server put the native's address there
+		for (index = 0; index < THREAD_NATIVES - 1 && (ucell)g_main_natives[index].fn != operand; index++) {}
+	cell result = 0;
+	amx->error = on_thread(amx, index, &result, params);
+	return result;
+}
+struct OnThread {
+	AMX *amx;
+	const unsigned long outer;
+	explicit OnThread(AMX *amx) : amx(amx), outer(g_busy) {
+		if (!outer) {
+			g_busy = this_thread(); // from here on, FrozenThread puts everything back
+			barrier();
+			for (int i = 0; i < THREAD_NATIVES; i++) THREAD_TABLE[i].fn = NATIVE_TABLE[i].fn ? thread_native : nullptr;
+		}
+		g_thread_callback = amx->callback;
+		amx->callback = callback;
+		g_previous = on_thread; NATIVE_TABLE = THREAD_TABLE;
+	}
+	~OnThread() {
+		amx->callback = g_thread_callback;
+		g_previous = g_main_callback; NATIVE_TABLE = g_main_natives;
+		barrier();
+		g_busy = outer;
+	}
+};
+// Runs the script while compiled code is in the middle of something else, and puts everything here back after that:
+// - The main thread runs it while the other one is stopped by sync_interrupt. PawnPlus keeps what is in the AMX.
+// - "amx_fork" with fork_machine continues in a copy of the script, with its own memory. That has no redirects or stubs, so
+//   only functions that never call one in Pawn can run on it.
+// - A native that was called in such a copy calls the script itself.
+static AMX *g_script; // the script itself
+struct Switched {
+	const unsigned long busy;
+	const ucell hea, heap, alt, base;
+	void **const abort;
+	const int error;
+	const Where where;
+	const AmxCallback previous, thread_callback;
+	NativeDef *const natives;
+	AMX *const shell;
+	unsigned char *const data, *const code;
+	void *const debug;
+	ucell *const patched;
+	const bool copy;
+	ucell frame[3], original[2];
+	explicit Switched(AMX *amx) : busy(g_busy ? wait() : 0), hea(HEA), heap(g_heap), alt(g_alt), base(g_base), abort(g_abort), error(g_error),
+		where(g_where), previous(g_previous), thread_callback(g_thread_callback), natives(NATIVE_TABLE), shell(SHELL), data(D), code(g_code),
+		debug(g_debug), patched(g_patched), copy(g_copy) {
+		for (int i = 0; i < 3; i++) frame[i] = g_frame[i];
+		for (int i = 0; i < 2; i++) original[i] = g_original[i];
+		g_previous = g_main_callback; g_abort = nullptr;
+		if (amx != shell) {
+			const cell *h = (const cell *)amx->base;
+			g_copy = amx != g_script;
+			SHELL = amx; D = amx->data ? amx->data : amx->base + h[4]; g_code = amx->base + h[3];
+			if (g_copy) g_debug = amx->debug;
+			g_patched = nullptr;
+		}
+		NATIVE_TABLE = natives_of(amx);
+		g_busy = 0;
+	}
+	~Switched() {
+		HEA = hea; g_heap = heap; g_alt = alt; g_base = base; g_abort = abort; g_error = error; g_where = where;
+		g_previous = previous; g_thread_callback = thread_callback; NATIVE_TABLE = natives;
+		if (SHELL != shell) {
+			SHELL = shell; D = data; g_code = code; g_debug = debug; g_patched = patched; g_copy = copy;
+			for (int i = 0; i < 2; i++) g_original[i] = original[i];
+		}
+		for (int i = 0; i < 3; i++) g_frame[i] = frame[i];
+		barrier();
+		g_busy = busy;
+	}
+	static unsigned long wait() { // on Linux PawnPlus sends a signal, and doesn't wait until the thread has stopped
+		for (int i = 0; i < 2000; i++) __builtin_ia32_pause();
+		return g_busy;
+	}
+};
+static bool is_copy(AMX *amx) {
+	const cell *a = (const cell *)amx->base, *b = (const cell *)g_script->base; // size, magic.., flags.., code data heap stack start publics natives
+	if (!a || a == b || (amx->debug && amx->debug != g_debug) || a[0] != b[0] || a[3] != b[3] || a[4] != b[4] || a[5] != b[5] || a[6] != b[6] || a[8] != b[8] || a[9] != b[9]) return false;
+	return !memcmp((const char *)a + 12, (const char *)b + 12, b[9] - 12); // up to the natives: the names and addresses of the publics
+}
+static bool thread_allowed(AMX *amx, int index) {
+	const unsigned long id = this_thread();
+	if (!THREAD_NATIVES || (g_busy && g_busy != id)) return false;
+	if (index >= 0) return g_compiled_on == id; // called by a native there
+	const bool same = g_compiled_on == id && g_paused_at == amx->cip;
+	if (!same) g_interrupt = false;
+	const PointDef *p = point((ucell)amx->cip);
+	if (p && p->detach) {
+		g_interrupt = M((ucell)amx->stk + 4) & 2; // sync_interrupt
+		p = point((ucell)amx->cip);
+	}
+	const bool yes = p && (p->detach || same);
+	if (yes) g_compiled_on = id;
+	else if (g_compiled_on == id) g_compiled_on = 0;
+	return yes;
+}
+
+struct Resumed { ucell at, frm, stk, pri, alt, base; };
+static Regs go_on(ucell where) {
+	Resumed &r = *(Resumed *)where;
+	while (const PointDef *p = point(r.at)) {
+		r.base = r.frm;
+		const Regs regs = p->fn(r.at, r.frm, r.stk, r.pri, r.alt);
+		r.pri = regs.pri; r.alt = regs.alt;
+		r.at = M(r.base + 4); r.stk = r.base + 12 + M(r.base + 8); r.frm = M(r.base); // "retn"
+	}
+	return { r.pri, r.alt };
+}
+// The interpreter continues in the Pawn code of these functions, so nothing may be changed there from now on.
+static void hold(ucell at, ucell frm) {
+	while (at && at < IMG.code_size) {
+		HELD[entry_at(at)] = true;
+		if (frm < HEA || frm + 8 > IMG.stack_top) break;
+		const ucell next = M(frm);
+		at = M(frm + 4);
+		if (next <= frm) break;
+		frm = next;
+	}
+}
+static int resume(AMX *amx, int *result) {
+	const cell reset_stk = amx->reset_stk, reset_hea = amx->reset_hea;
+	Resumed r = { (ucell)amx->cip, (ucell)amx->frm, (ucell)amx->stk, (ucell)amx->pri, (ucell)amx->alt, (ucell)amx->frm };
+	const int start = entry_at(r.at);
+	restore_error();
+	if (!point(r.at) || amx->debug != g_debug || amx->stk > amx->stp || amx->hea < amx->hlw || amx->hea + 64 > amx->stk) {
+		HEA = (ucell)amx->hea;
+		hold(r.at, r.frm);
+		return DIRECT_NO;
+	}
+	HEA = (ucell)amx->hea;
+	if (g_busy && g_interrupt) cover(amx, r.stk); // not for the main thread, see Switched
+	cell value = 0;
+	const int err = enter(go_on, (ucell)&r, &value);
+	if (__builtin_expect(err, 0)) return stopped(amx, err, ENTRIES[start].name, r.base, reset_stk, reset_hea);
+	if (!r.at) return finished(amx, result, (cell)r.pri, (cell)r.alt, (cell)r.frm, reset_stk, reset_hea);
+	amx->cip = (cell)r.at; amx->frm = (cell)r.frm; amx->stk = (cell)r.stk; amx->hea = (cell)HEA;
+	amx->pri = (cell)r.pri; amx->alt = (cell)r.alt;
+	amx->reset_stk = reset_stk; amx->reset_hea = reset_hea;
+	hold(r.at, r.frm);
+	return DIRECT_CONTINUE;
+}
+
+// What amx_Exec and callback() do for a compiled callback, but without the interpreter, see direct.h. Which function belongs to
+// the callback is read from the script itself, in case a library changed its table or its code. The AMX ends up like after
+// amx_Exec: PawnPlus and others read it.
+static inline __attribute__((always_inline)) int start(AMX *amx, int *result, int index, bool on_thread) {
+	const cell *h = (const cell *)(amx->base + 32); // publics natives
+	const unsigned char *entry = amx->base + h[0] + index * *(short *)(amx->base + 10);
+	if (entry >= amx->base + h[1]) return DIRECT_NO;
+	const ucell addr = *(const ucell *)entry;
+	if (addr > IMG.code_size - 12) return DIRECT_NO;
+	const ucell *c = (const ucell *)(g_code + addr);
+	if (c[0] != g_proc) return DIRECT_NO;
+	int number = (int)(c[2] - MAGIC);
+	PublicFn fn;
+	if (__builtin_expect(c[1] == g_sysreq && (ucell)number < (ucell)ENTRY_COUNT, 1)) fn = ENTRIES[number].fn;
+	else if (CHANGED[number = entry_at(addr)] || !(fn = UNMARKED[number])) return DIRECT_NO;
+	const PublicDef &f = ENTRIES[number];
+	const cell stk = amx->stk, hea = amx->hea, bytes = amx->paramcount * 4;
+	if (on_thread && g_interrupt && !PURE[number]) return DIRECT_NO;
+	if (!fn || f.addr != addr || stk > amx->stp || hea < amx->hlw || hea + 128 > stk) return DIRECT_NO; // it reports that
+	restore_error();
+	HEA = (ucell)hea;
+	amx->paramcount = 0;
+	const ucell base = (ucell)stk - 12;
+	M(base + 8) = (ucell)bytes; M(base + 4) = 0; M(base) = 0; // arguments, return address, the caller's frame
+	if (on_thread && g_interrupt) cover(amx, base);
+	cell value = 0;
+	const int err = enter(fn, base + 4, &value);
+	if (__builtin_expect(err, 0)) return stopped(amx, err, f.name, base, stk + bytes, hea);
+	return finished(amx, result, value, 0, 0, stk + bytes, hea);
+}
+// The rare cases of pawn2native_direct. Not in there, because that would make every callback slower.
+static __attribute__((noinline)) int switched(AMX *amx, int *result, int index, ServerExec exec) {
+	Switched other(amx);
+	int answer = DIRECT_NO;
+	if (amx != g_script || amx->callback == callback) answer = index < 0 ? resume(amx, result) : start(amx, result, index, false);
+	return answer >= 0 ? answer : exec(amx, result, answer == DIRECT_CONTINUE ? -2 : index);
+}
+static __attribute__((noinline)) int in_thread(AMX *amx, int *result, int index) {
+	if (!thread_allowed(amx, index)) return DIRECT_NO;
+	OnThread thread(amx);
+	const int answer = index < 0 ? resume(amx, result) : start(amx, result, index, true);
+	if (index < 0) g_paused_at = amx->cip;
+	return answer;
+}
+extern "C" EXPORT int pawn2native_direct(void *script, int *result, int index, ServerExec exec) {
+	AMX *amx = (AMX *)script;
+	const bool other = amx != SHELL;
+	if (__builtin_expect(other, 0)) { // another script, a copy of this one, or this one while a copy runs
+		if (!SHELL || this_thread() != g_thread || (amx != g_script && (index != -2 || !is_copy(amx) || !PURE[entry_at(amx->cip)]))) return DIRECT_NO;
+	}
+	g_hooked = true;
+	if (g_starting || (amx->flags & 0xD000) != 0x9000 || index == -1) return DIRECT_NO; // relocated, natives registered, not "browse"
+	if (index < 0 && ENTRIES[entry_at(amx->cip)].addr == (ucell)amx->cip) return DIRECT_NO; // a Pawn function called by compiled code, see interpret()
+	if (__builtin_expect(this_thread() != g_thread, 0)) return in_thread(amx, result, index);
+	if (__builtin_expect(other || g_busy, 0)) return switched(amx, result, index, exec);
+	if (amx->callback != callback) return DIRECT_NO;
+	return index < 0 ? resume(amx, result) : start(amx, result, index, false); // AMX_EXEC_CONT is -2
 }
 
 extern "C" EXPORT const CompiledScriptApi *pawn2native_script() {
@@ -352,7 +677,8 @@ int pawn2native_attach(void *script, ExecFn exec, LogFn log) {
 		return 0;
 	}
 	SHELL = amx; D = data;
-	NATIVE_TABLE = (NativeDef *)(amx->base + h[6]);
+	NATIVE_TABLE = g_main_natives = natives_of(amx);
+	g_script = amx;
 	g_code = amx->base + h[0];
 	g_patched = nullptr;
 	g_before = nullptr; g_starting = false;
@@ -397,6 +723,7 @@ extern "C" EXPORT void pawn2native_watch(const void *before, void *after, int ti
 	restore_error();
 	mark_changed();
 	g_starting = false;
+	g_debug = SHELL->debug;
 	if (g_before) for (int i = 0; i < ENTRY_COUNT; i++) if (CHANGED[i] == 1) to_pawn(i);
 }
 static void take_over() {
@@ -405,6 +732,8 @@ static void take_over() {
 	// amx_Init may have rewritten opcodes to handler addresses, so copy them from existing code
 	ucell proc = *(ucell *)(code + IMG.proc_at);
 	ucell sysreq_c = *(ucell *)(code + IMG.sysreq_at), retn = *(ucell *)(code + IMG.retn_at);
+	g_proc = proc; g_sysreq = sysreq_c;
+	g_debug = amx->debug; g_thread = this_thread();
 	int done = 0, callbacks = 0, left = 0;
 	for (int i = 0; i < ENTRY_COUNT; i++) {
 		if (!ENTRIES[i].fn || (LATE && CHANGED[i])) { left++; continue; }
@@ -417,7 +746,7 @@ static void take_over() {
 		callbacks += ENTRIES[i].named;
 	}
 	write_stubs();
-	g_previous = amx->callback;
+	g_previous = g_main_callback = amx->callback;
 	amx->callback = callback;
 	logprintf("[pawn2native] " SCRIPT_NAME ": compiled code active: %d functions (%d callbacks), %d left in Pawn", done, callbacks, left);
 }

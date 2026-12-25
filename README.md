@@ -49,14 +49,15 @@ python3 pawn2native.py --loader path/to/server/components/pawn2native-loader.so
 | `release/` | makes the single-file versions, `build.py` there says how |
 | `src/loader.cpp` | the component that loads the scripts folder |
 | `src/crashdetect.cpp` | the optional component for error and crash reports, slow callbacks and profiles |
+| `src/hook.h`, `src/direct.h` | start compiled callbacks without the interpreter. `"pawn2native": {"direct_callbacks": false}` in `config.json` turns it off |
 | `src/plugin.cpp`, `src/script_api.h` | the part inside each compiled script that connects it |
 | `tests/compare.sh`, `tests/compare-server.sh` | small scripts, compiled against interpreted |
 | `tests/compare.py` | the same on Linux and Windows, run by GitHub for every change |
-| `tests/reports.py`, `tests/mistakes.pwn`, `tests/dropin.pwn` | what that component reports, for Pawn and compiled scripts |
+| `tests/reports.py`, `tests/mistakes.pwn`, `tests/dropin.pwn`, `tests/frozen.pwn` | what that component reports, for Pawn and compiled scripts |
 | `tests/api_version.py` | fails when the part shared by loader and scripts changes without a new version number |
 | `tests/ysi_tests/` | YSI 5 scripts that check every answer, `run.py` there runs them as Pawn and compiled |
-| `tests/run-legacy.sh` | legacy plugins: pp_foreach, pp_hooks, streamer, and a crash with crashdetect. Linux only |
-| `tests/bench.pwn`, `tests/bench-maths.pwn` | the speed tests on the wiki |
+| `tests/run-legacy.sh` | legacy plugins: PawnPlus threads and forks, a pausing native, pp_foreach, pp_hooks, streamer, and a crash with crashdetect. Linux only |
+| `tests/bench.pwn`, `tests/bench-maths.pwn`, `tests/bench-pause.pwn` | the speed tests on the wiki |
 | `tests/run-gamemode.sh` | runs a real gamemode with no network and a fake database |
 
 The tests need a server folder: `SERVER=path/to/server tests/compare.sh`.
