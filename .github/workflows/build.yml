@@ -86,3 +86,87 @@ jobs:
         run: python tests/ysi_tests/run.py run deps/Server out/windows/ysi out/pawn2native-loader.dll
       - uses: actions/upload-artifact@v4
         with: { name: loader-windows, path: out/pawn2native-loader.dll }
+  single-file:
+    needs: [linux, windows]
+    runs-on: ubuntu-26.04 # its g++ and Python go into the Linux file
+    timeout-minutes: 15
+    env:
+      WINLIBS: https://github.com/brechtsanders/winlibs_mingw/releases/download/15.2.0posix-14.0.0-msvcrt-r7/winlibs-i686-posix-dwarf-gcc-15.2.0-mingw-w64msvcrt-14.0.0-r7.7z
+      WINLIBS_SHA256: 3b772c700436a2235ac1640ff44f61996d28f418f67a209a8b04be3301d74f23
+      PYTHON: https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip
+      PYTHON_SHA256: 52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: loader-linux, path: deps }
+      - uses: actions/download-artifact@v4
+        with: { name: loader-windows, path: deps }
+      - name: Install compilers
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -q -o Acquire::Retries=3 -o Acquire::http::Timeout=20
+          sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -qy -o Acquire::Retries=3 -o Acquire::http::Timeout=20 --no-install-recommends g++ zlib1g-dev g++-mingw-w64-i686 libstdc++6:i386 7zip
+      - name: Download g++ and Python for Windows
+        run: |
+          curl -sfL --retry 3 -o deps/winlibs.7z "$WINLIBS"
+          curl -sfL --retry 3 -o deps/python.zip "$PYTHON"
+          echo "$WINLIBS_SHA256  deps/winlibs.7z
+          $PYTHON_SHA256  deps/python.zip" | sha256sum -c
+          7z x -odeps/winlibs deps/winlibs.7z > /dev/null
+          7z x -odeps/python deps/python.zip > /dev/null
+      - name: Build
+        run: |
+          /usr/bin/python3 release/build.py out/pawn2native --loader-file deps/pawn2native-loader.so
+          /usr/bin/python3 release/build.py out/pawn2native.exe --loader-file deps/pawn2native-loader.dll --windows deps/winlibs/mingw32 deps/python
+      - uses: actions/upload-artifact@v4
+        with: { name: single-file, path: out }
+  test-single-file:
+    needs: single-file
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-22.04, windows-2022] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults: { run: { shell: bash } }
+    env: { PY: "${{ matrix.os == 'windows-2022' && 'python' || 'python3' }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: single-file, path: out }
+      - name: Download the server
+        run: |
+          mkdir -p deps
+          if [ "$RUNNER_OS" = Windows ]; then
+            gh release download $SERVER_VERSION --repo openmultiplayer/open.mp --pattern open.mp-win-x86.zip --dir deps
+            7z x deps/open.mp-win-x86.zip -odeps > /dev/null
+          else
+            gh release download $SERVER_VERSION --repo openmultiplayer/open.mp --pattern open.mp-linux-x86.tar.gz --dir deps
+            tar xzf deps/open.mp-linux-x86.tar.gz -C deps
+            sudo dpkg --add-architecture i386
+            sudo apt-get update -q -o Acquire::Retries=3 -o Acquire::http::Timeout=20
+            sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -qy -o Acquire::Retries=3 -o Acquire::http::Timeout=20 --no-install-recommends libc6:i386 libstdc++6:i386 libatomic1:i386
+          fi
+        env: { GH_TOKEN: "${{ github.token }}" }
+      - name: Compile the test scripts with the single file
+        run: |
+          chmod +x out/pawn2native
+          export PAWN2NATIVE="$PWD/out/pawn2native"
+          if [ "$RUNNER_OS" = Windows ]; then
+            PAWN2NATIVE="$(cygpath -w "$PWD/out/pawn2native.exe")"
+            mkdir -p /c/Jānis
+            export LOCALAPPDATA='C:\Jānis' TEMP='C:\Jānis' TMP='C:\Jānis' # a user name the linker can't write
+          fi
+          "$PAWN2NATIVE" --loader out/loader/pawn2native-loader.bin
+          $PY tests/compare.py build deps/Server out/test
+      - name: Test
+        run: |
+          EXT=so; [ "$RUNNER_OS" = Windows ] && EXT=dll
+          mv out/loader/pawn2native-loader.bin out/loader/pawn2native-loader.$EXT
+          $PY tests/compare.py run deps/Server out/test out/loader/pawn2native-loader.$EXT
+      - name: Other Linux systems with nothing installed
+        if: runner.os == 'Linux'
+        run: |
+          for image in alpine:3.22 debian:11-slim fedora:43 ubuntu:20.04; do
+            docker run --rm -v "$PWD/out:/out" $image /out/pawn2native /out/test/test.amx -o /out/test/other.so
+            cmp out/test/other.so out/test/plain/test.so
+          done

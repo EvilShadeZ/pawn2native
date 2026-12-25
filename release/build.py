@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Pack pawn2native, Python and g++ into one program that needs nothing installed. Linux only for now.
+"""Pack pawn2native, Python and g++ into one program that needs nothing installed. Runs on Ubuntu.
 
-  python3 release/build.py out/pawn2native [--loader-file pawn2native-loader.so]
+  python3 release/build.py out/pawn2native --loader-file pawn2native-loader.so
+  python3 release/build.py out/pawn2native.exe --loader-file pawn2native-loader.dll --windows winlibs/mingw32 python-embed
 
-It takes this computer's own Python and g++, so compiled scripts come out the same as with pawn2native.py here. Needs
+The Windows one takes the unpacked 32-bit msvcrt version of g++ from https://winlibs.com and the "embeddable package" (64-bit) from
+https://python.org. It needs g++-mingw-w64-i686, or Wine. The Linux one takes this computer's own Python and g++, so compiled scripts come out the same as with pawn2native.py here. It needs
 gcc, zlib1g-dev and the 32-bit libstdc++. The licences of everything packed in go along, see NOTICE below.
 """
 import argparse
 import concurrent.futures as cf
 import gzip
 import hashlib
+import io
+import lzma
 import modulefinder
-import os
 import py_compile
 import re
 import shutil
@@ -19,6 +22,7 @@ import struct
 import subprocess
 import sys
 import sysconfig
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -65,12 +69,47 @@ def packages(files):
                   for p in found)
 
 
+def add_app(add, loader, extension):
+    for f in (APP / "pawn2native.py", APP / "LICENSE", *(APP / "src").iterdir()):
+        if f.is_file():
+            add(f"app/{f.relative_to(APP)}", f)
+    if loader:
+        add(f"app/pawn2native-loader{extension}", loader)
+
+
+def add_common_licences(add):
+    for f in Path("/usr/share/common-licenses").iterdir():
+        if f.name.startswith(("GPL-", "LGPL-", "GFDL-")) and not f.is_symlink():
+            add(f"licences/{f.name}.txt", f)
+
+
+def entry(kind, path, data):
+    return struct.pack("<III", kind, len(path.encode()), len(data)) + path.encode() + data
+
+
+def finish(output, launcher, payload, files):
+    name = hashlib.sha256(launcher + payload).hexdigest()[:16].encode()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(launcher + payload + struct.pack("<24sQ8s", name, len(launcher), b"P2NPACK1"))
+    output.chmod(0o755)
+    print(f"built {output} ({output.stat().st_size / 1e6:.1f} MB, {sum(len(d) for _, d in files.values()) / 1e6:.0f} MB unpacked)")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("output", type=Path)
     p.add_argument("--loader-file", type=Path, help="also pack this loader, for --loader")
+    p.add_argument("--windows", type=Path, nargs=2, metavar=("MINGW32", "PYTHON"))
     a = p.parse_args()
+    if not shutil.which("dpkg-query"):
+        sys.exit("only works on Ubuntu for now: the licences come from its packages")
+    if a.windows:
+        windows(a.output, a.loader_file, *a.windows)
+    else:
+        linux(a.output, a.loader_file)
 
+
+def linux(output, loader):
     files = {}  # path when unpacked: (kind, contents)
     origins = []  # files from this computer's packages
 
@@ -105,11 +144,7 @@ def main():
         origins.append(LIBS / name)
 
     # pawn2native and the part of Python's library it uses.
-    for f in (APP / "pawn2native.py", APP / "LICENSE", *(APP / "src").iterdir()):
-        if f.is_file():
-            add(f"app/{f.relative_to(APP)}", f)
-    if a.loader_file:
-        add("app/pawn2native-loader.so", a.loader_file)
+    add_app(add, loader, ".so")
     library = Path(sysconfig.get_path("stdlib"))
     used = set()
     for script in ("pawn2native.py", "src/amx2cpp.py", "src/hollow.py"):
@@ -125,20 +160,15 @@ def main():
     origins.append(library / "os.py")
 
     text = NOTICE
-    if shutil.which("dpkg-query"):
-        for package, version, source, source_version in packages(dict.fromkeys(origins)):
-            text += f"{package} {version}: https://launchpad.net/ubuntu/+source/{source}/{source_version}\n"
-            add(f"licences/{package}.txt", Path("/usr/share/doc") / package / "copyright")
-        for f in Path("/usr/share/common-licenses").iterdir():
-            if f.name.startswith(("GPL-", "LGPL-", "GFDL-")) and not f.is_symlink():
-                add(f"licences/{f.name}.txt", f)
-    else:
-        sys.exit("only works on Ubuntu for now: the licences come from its packages")
+    for package, version, source, source_version in packages(dict.fromkeys(origins)):
+        text += f"{package} {version}: https://launchpad.net/ubuntu/+source/{source}/{source_version}\n"
+        add(f"licences/{package}.txt", Path("/usr/share/doc") / package / "copyright")
+    add_common_licences(add)
     files["licences/README.txt"] = FILE, text.encode()
 
     with tempfile.TemporaryDirectory() as tmp:
         stub = Path(tmp) / "launcher"
-        run("gcc", "-O2", "-Wall", "-static", "-s", HERE / "launcher.c", "-lz", "-o", stub)
+        run("gcc", "-O2", "-Wall", "-static", "-s", HERE / "linux.c", "-lz", "-o", stub)
         # Compiled Python files, so that every start doesn't do that again.
         for path in [p for p in files if p.startswith("usr/lib/python") and p.endswith(".py")]:
             source = Path(tmp) / "x.py"
@@ -149,15 +179,82 @@ def main():
             files[f"{folder}/__pycache__/{name[:-3]}.{sys.implementation.cache_tag}.pyc"] = FILE, Path(pyc).read_bytes()
         launcher = stub.read_bytes()
     # The wrappers are copies of the launcher, so it comes first.
-    body = b"".join(struct.pack("<III", kind, len(path.encode()), len(data)) + path.encode() + data
-                    for path, (kind, data) in sorted(files.items())) + struct.pack("<III", END, 0, 0)
+    body = b"".join(entry(kind, path, data) for path, (kind, data) in sorted(files.items())) + entry(END, "", b"")
     with cf.ThreadPoolExecutor() as pool:  # several gzip streams in a row count as one
         payload = b"".join(pool.map(lambda at: gzip.compress(body[at:at + PART], 9, mtime=0), range(0, len(body), PART)))
-    name = hashlib.sha256(launcher + body).hexdigest()[:16].encode()
-    a.output.parent.mkdir(parents=True, exist_ok=True)
-    a.output.write_bytes(launcher + payload + struct.pack("<24sQ8s", name, len(launcher), b"P2NPACK1"))
-    os.chmod(a.output, 0o755)
-    print(f"built {a.output} ({a.output.stat().st_size / 1e6:.1f} MB, {sum(len(d) for _, d in files.values()) / 1e6:.0f} MB unpacked)")
+    finish(output, launcher, payload, files)
+
+
+WINDOWS_NOTICE = """pawn2native itself is under the MIT licence. This program also contains separate programs and libraries under
+their own licences, unchanged:
+
+Python (python folder), Python licence in python/LICENSE.txt: https://www.python.org/downloads/source/
+
+g++ and what it needs (mingw32 folder), from the WinLibs build described below. The sources and how it was built:
+https://github.com/brechtsanders/winlibs_mingw and https://github.com/brechtsanders/winlibs_recipes
+  GCC (GPL 3 with the runtime library exception): https://ftp.gnu.org/gnu/gcc/
+  GNU Binutils (GPL 3): https://sourceware.org/pub/binutils/
+  MinGW-w64 (public domain and MIT-like licences): https://sourceforge.net/projects/mingw-w64/files/mingw-w64/mingw-w64-release/
+  GMP, MPFR, MPC (LGPL 3): https://gmplib.org https://www.mpfr.org https://www.multiprecision.org
+  libiconv and gettext's libintl (LGPL 2.1): https://ftp.gnu.org/gnu/libiconv/ https://ftp.gnu.org/gnu/gettext/
+  isl (MIT): https://libisl.sourceforge.io
+  zlib (zlib licence): https://zlib.net
+  Zstandard (BSD): https://github.com/facebook/zstd
+
+You have a right to the source code of the GPL and LGPL ones. If a link stops working, ask at
+https://github.com/EvilShadeZ/pawn2native/issues.
+
+"""
+
+
+def dlls(program):
+    return re.findall(r"DLL Name: (\S+)", run("objdump", "-p", program))
+
+
+def windows(output, loader, mingw, python):
+    files, first = {}, {}
+
+    def add(path, source, to=files):
+        to[path] = FILE, source.read_bytes()
+
+    libexec = next((mingw / "libexec/gcc/i686-w64-mingw32").iterdir())
+    version = libexec.name
+    programs = [mingw / f"bin/{n}.exe" for n in ("g++", "as", "ld")]
+    programs += [libexec / n for n in ("cc1plus.exe", "collect2.exe", "liblto_plugin.dll")]
+    for f in programs:  # grows while the DLLs that the DLLs need are found
+        add(f"mingw32/{f.relative_to(mingw).as_posix()}", f)
+        programs += [d for d in (mingw / "bin" / name for name in dlls(f)) if d.exists() and d not in programs]
+    add(f"mingw32/lib/gcc/i686-w64-mingw32/{version}/libgcc.a", mingw / f"lib/gcc/i686-w64-mingw32/{version}/libgcc.a")
+    for name in ("msvcrt", "kernel32", "ucrtbase"):
+        add(f"mingw32/i686-w64-mingw32/lib/lib{name}.a", mingw / f"i686-w64-mingw32/lib/lib{name}.a")
+    add_app(add, loader, ".dll")
+    add_common_licences(add)
+    files["licences/README.txt"] = FILE, (WINDOWS_NOTICE + (mingw / "version_info.txt").read_text()).encode()
+
+    # Python as it was signed by its makers, only the parts in use.
+    library = next(python.glob("python3??.zip")).stem
+    for name in ("python.exe", f"{library}.dll", f"{library}.zip", *(f.name for f in python.glob("vcruntime140*.dll")), "_lzma.pyd", "LICENSE.txt"):
+        add(f"python/{name}", python / name, first)
+    first[f"python/{library}._pth"] = FILE, f"{library}.zip\r\n.\r\n..\\app\\src\r\n".encode()
+    add("python/unpack.py", HERE / "unpack.py", first)
+
+    rest = io.BytesIO()
+    with tarfile.open(fileobj=rest, mode="w") as tar:
+        for path, (_, data) in sorted(files.items()):
+            info = tarfile.TarInfo(path)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    everything = files | first
+    rest = rest.getvalue()
+    with cf.ThreadPoolExecutor() as pool:  # several xz streams in a row count as one
+        first["rest.tar.xz"] = FILE, b"".join(pool.map(lambda at: lzma.compress(rest[at:at + 2 * PART], preset=9), range(0, len(rest), 2 * PART)))
+    payload = b"".join(entry(kind, path, data) for path, (kind, data) in first.items()) + entry(END, "", b"")
+    with tempfile.TemporaryDirectory(dir=output.resolve().parent) as tmp:
+        exe = Path(tmp) / "launcher.exe"
+        gcc = ["i686-w64-mingw32-gcc"] if shutil.which("i686-w64-mingw32-gcc") else ["wine", mingw / "bin/gcc.exe"]
+        run(*gcc, "-O2", "-Wall", "-municode", "-static", "-s", HERE / "windows.c", "-o", exe)
+        launcher = exe.read_bytes()
+    finish(output, launcher, payload, everything)
 
 
 if __name__ == "__main__":

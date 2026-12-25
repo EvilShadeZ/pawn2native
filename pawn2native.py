@@ -29,12 +29,14 @@ import tempfile
 import zlib
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-SRC = HERE / "src"
 PACKED = os.environ.get("PAWN2NATIVE_PACKED")  # the single-file version, made by release/build.py: how it was started
+HERE = (Path(__file__).absolute() if PACKED else Path(__file__).resolve()).parent  # windows.c may give a short name, keep it
+SRC = HERE / "src"
 LIBS = next((p for p in (HERE.parent / "lib32", *map(Path, ("/usr/lib/i386-linux-gnu", "/usr/lib32"))) if (p / "libstdc++.so.6").exists()),
             Path("/usr/lib/i386-linux-gnu"))  # single-file version, Debian/Ubuntu, Arch
-FLAGS = "-m32 -O2 -fno-strict-aliasing -fno-stack-protector -msse2 -mfpmath=sse -mstackrealign -DPLUGIN".split()
+# Without this, g++ looks up the long names of folders again, and its linker can't use every letter in those.
+PACKED_FLAGS = ["-no-canonical-prefixes"] if PACKED and os.name == "nt" else []
+FLAGS = PACKED_FLAGS + "-m32 -O2 -fno-strict-aliasing -fno-stack-protector -msse2 -mfpmath=sse -mstackrealign -DPLUGIN".split()
 LINUX_FLAGS = FLAGS + ["-fPIC", "-fvisibility=hidden"]
 FREESTANDING = "-ffreestanding -fno-exceptions -fno-rtti".split()
 DOC = __doc__.replace("python3 pawn2native.py", PACKED).split("\nNeeds g++.")[0] if PACKED else __doc__
@@ -48,6 +50,7 @@ def run(*cmd):
 
 
 def main():
+    sys.stdout.reconfigure(errors="replace")  # Windows can't print every file name
     near = HERE.parent / "SampSharp"  # its checkout has both, if there is one next to this folder
     p = argparse.ArgumentParser(description=DOC, formatter_class=argparse.RawDescriptionHelpFormatter)
     if PACKED:
@@ -70,17 +73,18 @@ def main():
     if not (a.amx or a.loader or a.test_stubs):
         p.error("give a script, or --loader")
     tmp = Path(tempfile.gettempdir()) / f"pawn2native-{getattr(os, 'getuid', int)()}"
+    ready = HERE / f"pawn2native-loader{'.dll' if a.target == 'windows' else '.so'}"
+    if PACKED and a.loader:  # there is a ready-made one inside
+        need(ready, f"{a.target} loader in this file")
+        out = a.loader.resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        replace(Path(shutil.copyfile(ready, out.with_name(out.name + ".new"))), out)
+        a.loader = None
     if a.target == "linux":
         need(LIBS / "libstdc++.so.6", "32-bit libstdc++")
     elif a.loader or a.test_stubs:
         sys.exit("The Windows loader is built with Visual Studio, see .github/workflows/build.yml. "
                  "Ready-made ones: https://github.com/EvilShadeZ/pawn2native/releases")
-    if PACKED and a.loader:  # there is a ready-made one inside
-        need(HERE / "pawn2native-loader.so", "loader in this file")
-        out = a.loader.resolve()
-        out.parent.mkdir(parents=True, exist_ok=True)
-        replace(Path(shutil.copyfile(HERE / "pawn2native-loader.so", out.with_name(out.name + ".new"))), out)
-        a.loader = None
     for source, target in ((SRC / "loader.cpp", a.loader), (HERE / "tests/teststubs.cpp", a.test_stubs)):
         if target:
             component(source, target, tmp / "components", Path(a.sdk), Path(a.amx_headers))
@@ -95,6 +99,8 @@ def need(path, what):
 
 def windows_compiler():
     """32-bit MinGW: the cross compiler on Linux, or a g++ made for 32-bit Windows."""
+    if PACKED and os.name == "nt":
+        return str(HERE.parent / "mingw32/bin/g++.exe")
     for gxx in ("i686-w64-mingw32-g++", "g++"):
         if shutil.which(gxx) and re.match(r"i[36]86-.*mingw", run(gxx, "-dumpmachine")):
             return gxx
@@ -124,13 +130,14 @@ def link_dll(gxx, out, work, objects, image, maths):
     """Uses only DLLs that every Windows has. For maths that is ucrtbase, like the server: msvcrt's results can differ."""
     if image:
         (work / "extra.s").write_text('.section .rdata,"dr"\n.balign 16\n.globl _script_image\n_script_image:\n'
-                                      f'.incbin "{image.resolve().as_posix()}"\n')
+                                      f'.incbin "{image.absolute().as_posix()}"\n', encoding="utf-8")
         run(gxx, "-c", work / "extra.s", "-o", work / "extra.o")
         objects = [*objects, work / "extra.o"]
     out = out.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     new = out.with_name(out.name + ".new")
-    run(gxx, "-m32", "-shared", "-nostdlib", "-s", *objects, "-lgcc", *["-lucrtbase"] * maths, "-lmsvcrt", "-lkernel32", "-o", new)
+    run(gxx, *PACKED_FLAGS, "-m32", "-shared", "-nostdlib", "-s", *objects, "-lgcc", *["-lucrtbase"] * maths, "-lmsvcrt", "-lkernel32", "-o", work / "linked.dll")
+    shutil.copyfile(work / "linked.dll", new)  # the linker can't write to every folder name
     replace(new, out)
 
 
@@ -162,7 +169,7 @@ def script(a, tmp):
     out = a.output or folder / f"{name}{'.dll' if windows else '.so'}"
     # Builds that differ in more than the script's contents can run at the same time, so they don't share a folder.
     unique = zlib.crc32(repr((str(a.amx.resolve()), a.embed, a.fast_maths)).encode())
-    work = a.work or tmp / f"scripts-{a.target}" / f"{name}-{unique:08x}"
+    work = a.work or tmp / f"scripts-{a.target}" / f"{re.sub(r'[^!-~]', '_', name)}-{unique:08x}"
     work.mkdir(parents=True, exist_ok=True)
     # The loader compares this with the .amx the server loads. Debug information after the script doesn't count.
     raw = a.amx.read_bytes()

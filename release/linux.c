@@ -22,12 +22,19 @@ enum { FILE_ = 0, PROGRAM, WRAPPER, END };
 
 static char self[PATH_MAX];
 
+static int drop_file(const char *path, const struct stat *s, int type, struct FTW *f) {
+	return remove(path);
+}
+
+static const char *unfinished; // half unpacked folder
+
 static void die(const char *format, ...) {
 	va_list args;
 	va_start(args, format);
 	fputs("pawn2native: ", stderr);
 	vfprintf(stderr, format, args);
 	fputc('\n', stderr);
+	if (unfinished) nftw(unfinished, drop_file, 16, FTW_DEPTH | FTW_PHYS);
 	exit(1);
 }
 
@@ -85,10 +92,6 @@ static void unpack(int fd, const struct Trailer *t, const char *folder) {
 	gzclose(in);
 }
 
-static int drop_file(const char *path, const struct stat *s, int type, struct FTW *f) {
-	return remove(path);
-}
-
 static char *unpacked(int fd, const struct Trailer *t) {
 	const char *cache = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
 	char *base = cache && *cache == '/' ? join(cache, "/pawn2native/") : home && *home == '/' ? join(home, "/.cache/pawn2native/") : NULL;
@@ -100,6 +103,7 @@ static char *unpacked(int fd, const struct Trailer *t) {
 		// In a folder of its own first, so that another run never sees half of it.
 		char *temporary;
 		if (asprintf(&temporary, "%s%s.%d/", base, t->id, (int)getpid()) < 0) die("out of memory");
+		unfinished = temporary;
 		unpack(fd, t, temporary);
 		close(open(join(temporary, "done"), O_WRONLY | O_CREAT, 0600));
 		temporary[strlen(temporary) - 1] = 0;
@@ -108,6 +112,7 @@ static char *unpacked(int fd, const struct Trailer *t) {
 			if (stat(done, &s)) die("can't write %s: %s", folder, strerror(errno));
 			nftw(temporary, drop_file, 16, FTW_DEPTH | FTW_PHYS); // another run was first
 		}
+		unfinished = NULL;
 		strcat(folder, "/"); // still has room
 	}
 	return folder;

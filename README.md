@@ -7,6 +7,29 @@ output, including `-O2`. Experimental.
 
 ## Use
 
+Download `pawn2native.exe` (Windows) or `pawn2native` (Linux) from the [releases](https://github.com/EvilShadeZ/pawn2native/releases).
+It is one file with everything inside, nothing else to install. Pick the one for the system your server runs on.
+
+1. Once, put the loader component in the server's `components` folder:
+   ```
+   pawn2native --loader path/to/server/components/pawn2native-loader.dll
+   ```
+   (`pawn2native-loader.so` on Linux, where you first allow the download to run: `chmod +x pawn2native`)
+2. After every Pawn compile, compile the script. This writes `path/to/server/scripts/gamemode.dll` (or `.so`):
+   ```
+   pawn2native path/to/server/gamemodes/gamemode.amx
+   ```
+   On Windows you can also drop the `.amx` on `pawn2native.exe`.
+
+The first run unpacks about 80 MB, to `%LOCALAPPDATA%\pawn2native` or `~/.cache/pawn2native`. You can delete that folder at any time.
+The programs packed in have their own licences: see `licences` in the unpacked folder, also for their source code.
+Windows or an antivirus program may warn about it, because the file isn't signed and unpacks itself.
+
+Everything below works the same with the single file: write `pawn2native` instead of `python3 pawn2native.py`. The one
+difference is that it only compiles for the system it runs on.
+
+### With Python and your own g++
+
 Put the loader component in the server's `components` folder once. Download it from the
 [releases](https://github.com/EvilShadeZ/pawn2native/releases): `pawn2native-loader.dll` for Windows, or
 `pawn2native-loader.so` for Linux (needs glibc 2.34 or newer: Ubuntu 22.04, Debian 12). To build the Linux one yourself:
@@ -36,19 +59,13 @@ With `--embed`, the script is packed into the `.so` as well. The server can then
 
 ## Needs
 
+The single file needs nothing (Windows 10 or newer, or any 64-bit Linux). Without it:
+
 - Python 3.8+.
 - For Linux servers: g++ and the 32-bit C++ runtime (`libstdc++6:i386`, on Arch `lib32-gcc-libs`). g++-multilib isn't needed.
 - For Windows servers: 32-bit MinGW g++. On Ubuntu and Debian that is the package `g++-mingw-w64-i686`.
 - Only to build the Linux loader yourself: the open.mp SDK (`--sdk` or `$SDK`) and a folder with `amx/amx.h` (`--amx-headers` or `$AMXH`).
   A SampSharp checkout next to this folder is found by itself.
-
-### Single file for Linux
-
-`python3 release/build.py out/pawn2native --loader-file pawn2native-loader.so` packs all of this into one program, also Python and
-g++. Whoever downloads it needs nothing else, and it works the same way: `./pawn2native path/to/server/gamemodes/gamemode.amx`.
-`./pawn2native --loader path/to/server/components/pawn2native-loader.so` writes the loader. The first run unpacks it to
-`~/.cache/pawn2native` (about 80 MB, can be deleted at any time). It makes `.so` files only. Building it needs Ubuntu, `gcc`
-and `zlib1g-dev`. The licences and links to the source code of the packed programs are in `licences` in the unpacked folder.
 
 ## Speed
 
@@ -145,7 +162,7 @@ how much of it that is. Each number is the middle one of five server starts on t
 | `pawn2native.py` | the command |
 | `src/amx2cpp.py`, `src/runtime.h` | bytecode to C++ |
 | `src/hollow.py` | copy of a script with its compiled code wiped (used by `--embed`) |
-| `release/build.py`, `release/launcher.c` | the single-file version |
+| `release/` | makes the single-file versions, `build.py` there says how |
 | `src/loader.cpp` | the component that loads the scripts folder |
 | `src/plugin.cpp`, `src/script_api.h` | the part inside each compiled script that connects it |
 | `tests/compare.sh`, `tests/compare-server.sh` | small scripts, compiled against interpreted |

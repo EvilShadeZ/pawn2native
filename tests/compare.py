@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+PAWN2NATIVE = [os.environ["PAWN2NATIVE"]] if "PAWN2NATIVE" in os.environ else [sys.executable, "-B", str(HERE.parent / "pawn2native.py")]  # to test a single file
 WINDOWS = os.name == "nt"
 EXT = ".dll" if WINDOWS else ".so"
 # script: first line, last line of its own output
@@ -39,7 +40,7 @@ def build(server, work, target):
         if name not in ("empty", "changed"):
             ext = ".dll" if target == "windows" else ".so"
             # Both at the same time, they must not get in each other's way.
-            running = [subprocess.Popen([sys.executable, "-B", str(HERE.parent / "pawn2native.py"), str(work / f"{name}.amx"), "--target", target,
+            running = [subprocess.Popen([*PAWN2NATIVE, str(work / f"{name}.amx"), "--target", target,
                                          "-o", str(work / label / (name + ext))] + ["--embed"] * (label == "embed") + ["--fast-maths"] * (name == "maths"),
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for label in ("plain", "embed")]
             for p in running:
@@ -52,6 +53,8 @@ def build(server, work, target):
 
 def other_versions(work, target):
     """The version script, built for the loader before and after this one."""
+    if "PAWN2NATIVE" in os.environ:
+        return  # a single file can't be changed
     header = (HERE.parent / "src/script_api.h").read_text()
     number = int(re.search(r"PAWN2NATIVE_API = (\d+)", header)[1])
     for name, other in (("old", number - 1), ("new", number + 1)):
@@ -161,6 +164,9 @@ def mismatched(server, work, loader):
     for label, compiled, message in (("script too old", work / "old" / f"version{EXT}", "THIS COMPILED SCRIPT IS TOO OLD FOR YOUR LOADER:  version" + EXT),
                                      ("loader too old", work / "new" / f"version{EXT}", "YOUR LOADER IS TOO OLD FOR THIS SCRIPT:  version" + EXT),
                                      ("not a script", server / "components" / f"Actors{EXT}", f"Actors{EXT} isn't a script compiled by pawn2native")):
+        if not compiled.exists():
+            print(f"version, {label}: skipped")
+            continue
         text = serve(server, work, "version", "version end", loader, compiled)
         ok = message in text and "version 1\n" in text.replace("\r", "") and "compiled code active" not in text
         bad += not ok
