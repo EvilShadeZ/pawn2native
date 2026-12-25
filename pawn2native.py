@@ -173,9 +173,8 @@ def script(a, tmp):
     if folder.name in ("gamemodes", "filterscripts"):
         folder = folder.parent / "scripts"
     out = a.output or folder / f"{name}{'.dll' if windows else '.so'}"
-    options = [o for o, on in (("--slow-maths", a.slow_maths), ("--no-inline-floats", a.no_inline_floats), ("--fast-maths", a.fast_maths)) if on]
-    if a.pauses:
-        options.append("--pauses=" + ",".join(sorted(set(a.pauses.replace(" ", "").split(",")))))
+    maths = [o for o, on in (("--slow-maths", a.slow_maths), ("--no-inline-floats", a.no_inline_floats), ("--fast-maths", a.fast_maths)) if on]
+    options = maths + (["--pauses=" + ",".join(sorted(set(a.pauses.replace(" ", "").split(","))))] if a.pauses else [])
     # Builds that differ in more than the script's contents can run at the same time, so they don't share a folder.
     unique = zlib.crc32(repr((str(a.amx.resolve()), a.embed, options)).encode())
     work = a.work or tmp / f"scripts-{a.target}" / f"{re.sub(r'[^!-~]', '_', name)}-{unique:08x}"
