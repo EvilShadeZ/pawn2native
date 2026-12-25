@@ -38,7 +38,7 @@ public Ticks(n)
 	printf("Ticks %d stack %d heap %d", n, where(), heapAt());
 	wait_ticks(1);
 	printf("Ticks again %d sum %d stack %d heap %d", n, Sum(a, 8), where(), heapAt());
-	wait_ms(20);
+	wait_ticks(9);
 	printf("Ticks end %d sum %d", n, Sum(a, 8));
 	gDone++;
 	return n + 1;
@@ -102,6 +102,78 @@ public Nested(n)
 	if (n) r = CallLocalFunction("Nested", "i", n - 1);
 	return r + n;
 }
+// After a pause: errors of every kind, loops with a pause inside, and callers that only run as Pawn.
+forward Later(kind);
+public Later(kind)
+{
+	new a[6], text[16] = "kept";
+	Fill(a, 6, kind);
+	wait_ticks(1);
+	printf("Later %d %d '%s' heap %d", kind, Sum(a, 6), text, heapAt());
+	switch (kind)
+	{
+		case 0: printf("not reached %d", kind / gZero);
+		case 1: printf("not reached %d", clamp(kind, 3, gZero));
+		case 2: printf("not reached %d", Forever(0));
+		case 3: printf("not reached %d", Read(-5));
+		case 4: { wait_ticks(1); printf("not reached %d", a[kind + 2 + gZero]); }
+		case 5: { sleep 7; print("sleep goes on"); }
+		case 6: { printf("inner %d", CallLocalFunction("Later", "i", 0)); wait_ticks(2); printf("inner again %d", CallLocalFunction("Ticks", "i", 1)); }
+	}
+	gDone++;
+	return kind;
+}
+Inner(n, &out, const name[])
+{
+	for (new i; i < 3; i++)
+	{
+		for (new k; k < 50; k++) out += k * i;
+		if (i == n) continue;
+		wait_ticks(1 + i);
+		printf("Inner %s %d out %d", name, i, out);
+	}
+	return n + out;
+}
+Outer(n, const name[])
+{
+	new out = n, r = Inner(n, out, name) * 2 + Inner(n + 1, out, "literal");
+	return r + out;
+}
+forward Loops(n);
+public Loops(n)
+{
+	new r = Outer(n, "first");
+	printf("Loops %d: %d stack %d heap %d", n, r, where(), heapAt());
+	gDone++;
+	return r;
+}
+// stays in Pawn because of amx_fork, but what it calls doesn't
+forward PawnCaller(n);
+public PawnCaller(n)
+{
+	new r = Outer(n, "from Pawn"), result;
+	if (amx_fork(fork_data, result)) { printf("fork after a pause %d", r); return r; }
+	r += Outer(n + 1, "again");
+	printf("PawnCaller %d result %d stack %d heap %d", r, result, where(), heapAt());
+	gDone++;
+	return r;
+}
+// other callbacks run on the same stack in between
+forward Busy(n);
+public Busy(n)
+{
+	new a[40], total;
+	for (new i; i < n; i++)
+	{
+		Fill(a, 40, n + i);
+		wait_ms(5 + n % 3);
+		total += Sum(a, 40);
+	}
+	gDone++;
+	if (n % 10 == 0) printf("Busy %d %d", n, total);
+	return total;
+}
+
 forward Finish();
 public Finish() { printf("done %d", gDone); print("direct end"); }
 
@@ -129,9 +201,13 @@ public Start()
 	new Task:t = task_new();
 	task_keep(t, true);
 	printf("bound %d", task_bind(t, "Result", "i", 9));
-	SetTimerEx("Thread", 300, false, "i", 1);
-	SetTimerEx("BadNative", 500, false, "i", 1);
-	SetTimer("Finish", 900, false);
+	for (new i; i < 7; i++) printf("Later: %d", CallLocalFunction("Later", "i", i));
+	for (new i; i < 3; i++) printf("Loops: %d", CallLocalFunction("Loops", "i", i));
+	printf("PawnCaller: %d", CallLocalFunction("PawnCaller", "i", 1));
+	for (new i = 1; i <= 30; i++) CallLocalFunction("Busy", "i", i);
+	SetTimerEx("Thread", 1000, false, "i", 1);
+	SetTimerEx("BadNative", 1200, false, "i", 1);
+	SetTimer("Finish", 1700, false);
 	printf("Start end, stack %d heap %d", where(), heapAt());
 }
 main() { print("direct start"); SetTimer("Start", 200, false); }

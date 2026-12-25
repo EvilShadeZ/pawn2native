@@ -210,13 +210,13 @@ static int initHook(AMX *amx, void *program) {
 }
 
 // With "pawn2native": { "direct_callbacks": true } in config.json, compiled callbacks start directly instead of through the
-// interpreter. The server and plugins start them with amx_Exec. This hooks it before the plugins load, so one that hooks it as
+// interpreter, and go on in compiled code after a pause. The server and plugins start them with amx_Exec. This hooks it before the plugins load, so one that hooks it as
 // well (PawnPlus for example) still sees every callback first, and gets here when it calls the original.
 typedef int (*AmxExec)(AMX *amx, int *result, int index);
 static AmxExec g_exec; // the original
 static std::vector<DirectFn> g_direct;
 static int execHook(AMX *amx, int *result, int index) {
-	if (index >= 0)
+	if (index != -1) // AMX_EXEC_MAIN
 		for (DirectFn direct : g_direct) {
 			const int answer = direct(amx, result, index);
 			if (answer >= 0) return answer;

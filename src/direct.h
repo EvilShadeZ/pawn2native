@@ -1,6 +1,7 @@
 // Optional, not part of the format in script_api.h: loader and scripts also work when only one of them has this.
 #pragma once
-// Export "pawn2native_direct": amx_Exec for a compiled callback, without the interpreter. Returns the error, or 0, or one of these.
+// Export "pawn2native_direct": amx_Exec for a compiled callback, without the interpreter. With AMX_EXEC_CONT
+// it goes on after a pause. Returns the error, or 0, or one of these.
 enum { DIRECT_NO = -1, // not a compiled callback, or not a normal moment. Nothing was changed: amx_Exec has to do it
 	DIRECT_CONTINUE = -2 }; // the interpreter has to go on from the registers in the AMX, with AMX_EXEC_CONT
 typedef int (*DirectFn)(void *amx, int *result, int index);

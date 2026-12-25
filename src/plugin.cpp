@@ -20,6 +20,9 @@ static int g_error;
 static LogFn logprintf;
 static ExecFn g_exec;
 static unsigned char *g_code;
+static bool g_hooked; // the loader sends every amx_Exec to pawn2native_direct first
+static void *g_debug;  // the script's debug hook, normally
+static unsigned long g_thread;
 static ucell g_proc, g_sysreq; // these instructions as the server stores them
 static struct Where { ucell at, frm, pri; bool rerun; ucell stk; } g_where; // of the last error
 static ucell g_base, g_frame[3], *g_patched, g_original[2]; // see hand_over
@@ -45,6 +48,15 @@ extern "C" int __stdcall DllMainCRTStartup(void *, unsigned, void *) { return 1;
 #define EXPORT __attribute__((visibility("default")))
 #define HIDDEN __attribute__((visibility("hidden")))
 #endif
+static inline unsigned long this_thread() {
+	unsigned long id;
+#ifdef _WIN32
+	__asm__("movl %%fs:0x18, %0" : "=r"(id));
+#else
+	__asm__("movl %%gs:0, %0" : "=r"(id));
+#endif
+	return id;
+}
 #ifdef EMBED
 extern "C" HIDDEN const unsigned char script_image[];
 #else
@@ -124,7 +136,7 @@ static const char *blocked(ucell at, ucell frm, ucell base) {
 		const PublicDef &e = ENTRIES[i];
 		auto here = [&](ucell stub) { return stub && stub >= e.addr && entry_at(stub) == i; };
 		if (RESUMES[i] < (script_image ? 2 : 1) || (e.fn && at < e.end) || here(g_back) || here(g_fail)) return e.name;
-		HELD[i] = true;
+		if (!g_hooked) HELD[i] = true; // else only when the interpreter really continues there, see hold()
 		if (frm >= base) break;
 	}
 	return nullptr;
@@ -329,12 +341,102 @@ static int callback(AMX *amx, cell index, cell *result, const cell *params) {
 	return 0;
 }
 
+// Compiled code stopped with an error or a pause, started by pawn2native_direct. base is the outermost frame that it knows.
+static int stopped(AMX *amx, int err, const char *name, ucell base, cell reset_stk, cell reset_hea) {
+	if (err >= PAUSED) {
+		const char *why = blocked((ucell)amx->cip, (ucell)amx->frm, base);
+		if (!why) {
+			if (err == SLEEPS) { // the "sleep" itself is still to come
+				amx->cip = (cell)g_where.at; amx->frm = (cell)g_where.frm; amx->stk = (cell)g_where.stk; amx->hea = (cell)HEA;
+			}
+			amx->pri = (cell)g_where.pri; amx->alt = 0;
+			amx->reset_stk = reset_stk; amx->reset_hea = reset_hea;
+			return err == SLEEPS ? DIRECT_CONTINUE : SLEEP;
+		}
+		logprintf("[pawn2native] " SCRIPT_NAME ": '%s' tried to pause, but '%s' can't continue in Pawn", name, why);
+		err = amx->error = GENERAL;
+		g_where.at = 0;
+	}
+	logprintf("[pawn2native] " SCRIPT_NAME ": '%s' stopped with error %d", name, err);
+	// The interpreter only needs a valid stack to report the error.
+	if (reset_hea < amx->hlw || reset_hea + 64 > (cell)base || !fail_again(err, base)) {
+		amx->stk = reset_stk; amx->hea = reset_hea;
+		return err;
+	}
+	amx->cip = (cell)g_where.at; amx->frm = (cell)g_where.frm; amx->pri = (cell)g_where.pri; amx->alt = 0;
+	amx->stk = (cell)base; amx->hea = reset_hea;
+	amx->reset_stk = reset_stk; amx->reset_hea = reset_hea;
+	return DIRECT_CONTINUE;
+}
+static int finished(AMX *amx, int *result, cell pri, cell alt, cell frm, cell stk, cell hea) { // returned to the "halt 0" at the start
+	amx->stk = stk; amx->hea = hea;
+	amx->frm = frm; amx->cip = 8; amx->pri = pri; amx->alt = alt;
+	if (result) *result = pri;
+	return 0;
+}
+
+// After a pause everything about the running functions is on the script's stack. So the innermost one goes on behind its
+// pause, then the one that called it behind that call, and so on, until one has to continue in the interpreter.
+static const PointDef *point(ucell at) {
+	int low = 0, high = POINT_COUNT;
+	while (low < high) { const int mid = (low + high) / 2; if (POINTS[mid].at < at) low = mid + 1; else high = mid; }
+	return low < POINT_COUNT && POINTS[low].at == at && !CHANGED[entry_at(at)] ? &POINTS[low] : nullptr;
+}
+struct Resumed { ucell at, frm, stk, pri, alt, base; };
+static Regs go_on(ucell where) {
+	Resumed &r = *(Resumed *)where;
+	while (const PointDef *p = point(r.at)) {
+		r.base = r.frm;
+		const Regs regs = p->fn(r.at, r.frm, r.stk, r.pri, r.alt);
+		r.pri = regs.pri; r.alt = regs.alt;
+		r.at = M(r.base + 4); r.stk = r.base + 12 + M(r.base + 8); r.frm = M(r.base); // "retn"
+	}
+	return { r.pri, r.alt };
+}
+// The interpreter continues in the Pawn code of these functions, so nothing may be changed there from now on.
+static void hold(ucell at, ucell frm) {
+	while (at && at < IMG.code_size) {
+		HELD[entry_at(at)] = true;
+		if (frm < HEA || frm + 8 > IMG.stack_top) break;
+		const ucell next = M(frm);
+		at = M(frm + 4);
+		if (next <= frm) break;
+		frm = next;
+	}
+}
+static int resume(AMX *amx, int *result) {
+	const cell reset_stk = amx->reset_stk, reset_hea = amx->reset_hea;
+	Resumed r = { (ucell)amx->cip, (ucell)amx->frm, (ucell)amx->stk, (ucell)amx->pri, (ucell)amx->alt, (ucell)amx->frm };
+	const int start = entry_at(r.at);
+	if (this_thread() != g_thread || ENTRIES[start].addr == r.at) return DIRECT_NO; // a Pawn function called by compiled code, see interpret()
+	restore_error();
+	if (!point(r.at) || amx->debug != g_debug || amx->stk > amx->stp || amx->hea < amx->hlw || amx->hea + 64 > amx->stk) {
+		HEA = (ucell)amx->hea;
+		hold(r.at, r.frm);
+		return DIRECT_NO;
+	}
+	HEA = (ucell)amx->hea;
+	cell value = 0;
+	const int err = enter(go_on, (ucell)&r, &value);
+	if (__builtin_expect(err, 0)) return stopped(amx, err, ENTRIES[start].name, r.base, reset_stk, reset_hea);
+	if (!r.at) return finished(amx, result, (cell)r.pri, (cell)r.alt, (cell)r.frm, reset_stk, reset_hea);
+	amx->cip = (cell)r.at; amx->frm = (cell)r.frm; amx->stk = (cell)r.stk; amx->hea = (cell)HEA;
+	amx->pri = (cell)r.pri; amx->alt = (cell)r.alt;
+	amx->reset_stk = reset_stk; amx->reset_hea = reset_hea;
+	hold(r.at, r.frm);
+	return DIRECT_CONTINUE;
+}
+
 // What amx_Exec and callback() do for a compiled callback, but without the interpreter, see direct.h. Which function belongs to
 // the callback is read from the script itself, in case a library changed its table or its code. The AMX ends up like after
 // amx_Exec: PawnPlus and others read it.
 extern "C" EXPORT int pawn2native_direct(void *script, int *result, int index) {
 	AMX *amx = (AMX *)script;
-	if (amx != SHELL || index < 0 || g_starting || amx->callback != callback || (amx->flags & 0xD000) != 0x9000) return DIRECT_NO; // relocated, natives registered, not "browse"
+	if (amx != SHELL) return DIRECT_NO;
+	g_hooked = true;
+	if (g_starting || amx->callback != callback || (amx->flags & 0xD000) != 0x9000) return DIRECT_NO; // relocated, natives registered, not "browse"
+	if (index == -2) return resume(amx, result); // AMX_EXEC_CONT
+	if (index < 0) return DIRECT_NO;
 	const cell *h = (const cell *)(amx->base + 32); // publics natives
 	const unsigned char *entry = amx->base + h[0] + index * *(short *)(amx->base + 10);
 	if (entry >= amx->base + h[1]) return DIRECT_NO;
@@ -351,36 +453,9 @@ extern "C" EXPORT int pawn2native_direct(void *script, int *result, int index) {
 	const ucell base = (ucell)stk - 12;
 	M(base + 8) = (ucell)bytes; M(base + 4) = 0; M(base) = 0; // arguments, return address, the caller's frame
 	cell value = 0;
-	int err = enter(f.fn, base + 4, &value);
-	if (__builtin_expect(!err, 1)) {
-		amx->stk = stk + bytes; amx->hea = hea;
-		amx->frm = 0; amx->cip = 8; amx->pri = value; amx->alt = 0; // it returned to the "halt 0" at the start
-		if (result) *result = value;
-		return 0;
-	}
-	if (err >= PAUSED) {
-		const char *why = blocked((ucell)amx->cip, (ucell)amx->frm, base);
-		if (!why) {
-			if (err == SLEEPS) { // the "sleep" itself is still to come
-				amx->cip = (cell)g_where.at; amx->frm = (cell)g_where.frm; amx->stk = (cell)g_where.stk; amx->hea = (cell)HEA;
-			}
-			amx->pri = (cell)g_where.pri; amx->alt = 0;
-			amx->reset_stk = stk + bytes; amx->reset_hea = hea;
-			return err == SLEEPS ? DIRECT_CONTINUE : SLEEP;
-		}
-		logprintf("[pawn2native] " SCRIPT_NAME ": '%s' tried to pause, but '%s' can't continue in Pawn", f.name, why);
-		err = amx->error = GENERAL;
-		g_where.at = 0;
-	}
-	logprintf("[pawn2native] " SCRIPT_NAME ": '%s' stopped with error %d", f.name, err);
-	if (!fail_again(err, base)) {
-		amx->stk = stk + bytes; amx->hea = hea;
-		return err;
-	}
-	amx->cip = (cell)g_where.at; amx->frm = (cell)g_where.frm; amx->pri = (cell)g_where.pri; amx->alt = 0;
-	amx->stk = (cell)base; amx->hea = hea; // the interpreter only needs a valid stack to report the error
-	amx->reset_stk = stk + bytes; amx->reset_hea = hea;
-	return DIRECT_CONTINUE;
+	const int err = enter(f.fn, base + 4, &value);
+	if (__builtin_expect(err, 0)) return stopped(amx, err, f.name, base, stk + bytes, hea);
+	return finished(amx, result, value, 0, 0, stk + bytes, hea);
 }
 
 extern "C" EXPORT const CompiledScriptApi *pawn2native_script() {
@@ -458,6 +533,7 @@ extern "C" EXPORT void pawn2native_watch(const void *before, void *after, int ti
 	restore_error();
 	mark_changed();
 	g_starting = false;
+	g_debug = SHELL->debug;
 	if (g_before) for (int i = 0; i < ENTRY_COUNT; i++) if (CHANGED[i] == 1) to_pawn(i);
 }
 static void take_over() {
@@ -467,6 +543,7 @@ static void take_over() {
 	ucell proc = *(ucell *)(code + IMG.proc_at);
 	ucell sysreq_c = *(ucell *)(code + IMG.sysreq_at), retn = *(ucell *)(code + IMG.retn_at);
 	g_proc = proc; g_sysreq = sysreq_c;
+	g_debug = amx->debug; g_thread = this_thread();
 	int done = 0, callbacks = 0, left = 0;
 	for (int i = 0; i < ENTRY_COUNT; i++) {
 		if (!ENTRIES[i].fn || (LATE && CHANGED[i])) { left++; continue; }

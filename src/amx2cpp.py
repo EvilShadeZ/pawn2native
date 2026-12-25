@@ -301,6 +301,13 @@ def resumes(amx, body, tables, end, reach=None):
     return True
 
 
+def resume_points(amx, body, reach):
+    """Where compiled code can go on after a pause: behind each instruction that is expected to pause, or that called a function
+    which did. Not after "sysreq.n", the interpreter leaves a wrong stack pointer behind when that pauses."""
+    return [a + 8 for a, name, args in body if name == "sysreq.c" and YIELDS.match(amx.natives[args[0]][0]) or
+            name == "call" and args[0] in reach or name == "halt" and args[0] == 12]
+
+
 def changes_arguments(body):
     """Changes how many arguments it takes off the stack when it returns. A compiled call doesn't look at that."""
     return any(args[:1] == [8] and name in ("stor.s.pri", "stor.s.alt", "inc.s", "dec.s", "zero.s", "const.s") for _, name, args in body)
@@ -560,13 +567,12 @@ def main():
     room = redirect_size(ins)
     bins = [[0, i, []] for i in range(parts)] if parts > 1 else []
     long = []  # goes to out.long.cpp
+    points_of = {}  # where compiled code can go on after a pause: the function
     head = out
     for start, body in sorted(funcs, key=lambda f: -len(f[1])) if bins else funcs:
         if start in reason:
             w(f"Regs f{start:x}(ucell stk) {{ return interpret({start}u, stk); }}")
             continue
-        text = []
-        w = text.append
         here = {a for a, _, _ in body}
         targets, loops = set(), False
         for a, name, args in body:
@@ -580,57 +586,69 @@ def main():
         dead = {t for t in targets - here if t == start + size[start]}
         if targets - here - dead:
             sys.exit(f"jump out of function {start:#x}")
-        w(f"Regs f{start:x}(ucell stk) {{ {guard(start)}ucell pri=0, alt=0, frm; stk-=4; frm=stk; STKCHK({boundary(body, start, start + room)}u);")
-        prev = None
-        for a, name, args in body:
-            if a in targets:
-                w(f"L{a:x}:;")
-                prev = None
-            x = f"{args[0]}u" if args else ""
-            if name in ("proc", "casetbl"):
-                pass
-            elif name == "call":
-                if args[0] not in starts:
-                    sys.exit(f"call to non-function {args[0]:#x}")
-                # the argument byte count is normally pushed right before the call
-                cnt = f"{prev[1][0]}u" if prev and prev[0] == "push.c" else "M(stk+4)"
-                w(f"PUSH({a + 8}u); M(stk-4)=frm; {{ucell n={cnt}; Regs r=f{args[0]:x}(stk); pri=r.pri; alt=r.alt; stk+=8+n;}}")
-            elif name == "sysreq.c":
-                nat = amx.natives[args[0]][0]
-                w(inline.get(nat, "{call}").replace("{call}", f"pri=sysreq({args[0]},stk,frm,{a}u,{a + 8}u);"))
-            elif name == "sysreq.n":
-                nat = amx.natives[args[0]][0]
-                work = fast.get(nat, "{call}").replace("{call}", f"pri=sysreq({args[0]},stk,frm,{a}u,{a + 12}u);")
-                w(f"PUSH({args[1]}u); {work} stk+={args[1]}u+4;")
-            elif name == "retn":
-                w("return {pri,alt};")
-            elif name == "jump":
-                w(f"goto L{args[0]:x};")
-            elif name in COND:
-                w(f"if({COND[name]}) goto L{args[0]:x};")
-            elif name == "switch":
-                t = tables[args[0]]
-                cases = "".join(f"case {v}u: goto L{to:x};" for v, to in cases_found(t, windows))
-                w(f"switch(pri) {{ {cases} default: goto L{t[1]:x}; }}")
-            elif name == "halt" and args[0] == 12:
-                w(f"sleep_at({a}u,frm,stk,pri);")
-            elif name == "stack":
-                w(f"alt=stk; stk+={x};" + (f" STKCHK({a}u);" if args[0] >> 31 else f" STKLOW({a}u);" if args[0] > locals_size else ""))
-            elif name == "heap" and args[0] >> 31:
-                w(CODE[name].format(x, at=f"{a}u") + f" HEAPLOW({a}u);")
-            elif name == "lctrl":  # unknown numbers do nothing, like in the interpreter
-                w({0: f"pri={amx.cod}u;", 1: f"pri={amx.dat}u;", 2: "pri=HEA;", 3: "pri=IMG.stack_top;",
-                   4: "pri=stk;", 5: "pri=frm;", 9: "pri=flags();"}.get(args[0], ""))
-            elif name == "sctrl":  # 254 and 255 are crashdetect settings
-                w({2: "HEA=pri;", 4: "stk=pri;", 5: "frm=pri;"}.get(args[0], ""))
-            elif name in CODE:
-                w(CODE[name].format(*[f"{v}u" for v in args], at=f"{a}u"))
+        text = []
+        w = text.append
+        # A function that can pause gets a second version, which starts behind the pauses. The first one stays as fast as it was.
+        resumed = resume_points(amx, body, reach) if start in reach else []
+        points_of.update({t: start for t in resumed})
+        for points in [[], resumed] if resumed else [[]]:
+            if points:
+                w(f"Regs f{start:x}(ucell at, ucell frm, ucell stk, ucell pri, ucell alt) {{ switch(at) {{ " +
+                  " ".join(f"case {t}u: goto R{t:x};" for t in points) + " default: __builtin_unreachable(); }")
             else:
-                sys.exit(f"no translation for {name}")
-            prev = (name, args)
-        for t in dead:
-            w(f"L{t:x}:;")
-        w("halt(1001); }")
+                w(f"Regs f{start:x}(ucell stk) {{ {guard(start)}ucell pri=0, alt=0, frm; stk-=4; frm=stk; STKCHK({boundary(body, start, start + room)}u);")
+            prev = None
+            for a, name, args in body:
+                if a in targets:
+                    w(f"L{a:x}:;")
+                    prev = None
+                x = f"{args[0]}u" if args else ""
+                if name in ("proc", "casetbl"):
+                    pass
+                elif name == "call":
+                    if args[0] not in starts:
+                        sys.exit(f"call to non-function {args[0]:#x}")
+                    # the argument byte count is normally pushed right before the call
+                    cnt = f"{prev[1][0]}u" if prev and prev[0] == "push.c" else "M(stk+4)"
+                    w(f"PUSH({a + 8}u); M(stk-4)=frm; {{ucell n={cnt}; Regs r=f{args[0]:x}(stk); pri=r.pri; alt=r.alt; stk+=8+n;}}")
+                elif name == "sysreq.c":
+                    nat = amx.natives[args[0]][0]
+                    w(inline.get(nat, "{call}").replace("{call}", f"pri=sysreq({args[0]},stk,frm,{a}u,{a + 8}u);"))
+                elif name == "sysreq.n":
+                    nat = amx.natives[args[0]][0]
+                    work = fast.get(nat, "{call}").replace("{call}", f"pri=sysreq({args[0]},stk,frm,{a}u,{a + 12}u);")
+                    w(f"PUSH({args[1]}u); {work} stk+={args[1]}u+4;")
+                elif name == "retn":
+                    w("return {pri,alt};")
+                elif name == "jump":
+                    w(f"goto L{args[0]:x};")
+                elif name in COND:
+                    w(f"if({COND[name]}) goto L{args[0]:x};")
+                elif name == "switch":
+                    t = tables[args[0]]
+                    cases = "".join(f"case {v}u: goto L{to:x};" for v, to in cases_found(t, windows))
+                    w(f"switch(pri) {{ {cases} default: goto L{t[1]:x}; }}")
+                elif name == "halt" and args[0] == 12:
+                    w(f"sleep_at({a}u,frm,stk,pri);")
+                elif name == "stack":
+                    w(f"alt=stk; stk+={x};" + (f" STKCHK({a}u);" if args[0] >> 31 else f" STKLOW({a}u);" if args[0] > locals_size else ""))
+                elif name == "heap" and args[0] >> 31:
+                    w(CODE[name].format(x, at=f"{a}u") + f" HEAPLOW({a}u);")
+                elif name == "lctrl":  # unknown numbers do nothing, like in the interpreter
+                    w({0: f"pri={amx.cod}u;", 1: f"pri={amx.dat}u;", 2: "pri=HEA;", 3: "pri=IMG.stack_top;",
+                       4: "pri=stk;", 5: "pri=frm;", 9: "pri=flags();"}.get(args[0], ""))
+                elif name == "sctrl":  # 254 and 255 are crashdetect settings
+                    w({2: "HEA=pri;", 4: "stk=pri;", 5: "frm=pri;"}.get(args[0], ""))
+                elif name in CODE:
+                    w(CODE[name].format(*[f"{v}u" for v in args], at=f"{a}u"))
+                else:
+                    sys.exit(f"no translation for {name}")
+                if a + 8 in points and name in ("sysreq.c", "call", "halt"):
+                    w(f"R{a + 8:x}:;")
+                prev = (name, args)
+            for t in dead:
+                w(f"L{t:x}:;")
+            w("halt(1001); }")
         w = head.append
         if plugin and not loops and sum(line.count("CHK(") for line in text) > MANY_CHECKS:
             long += text
@@ -655,6 +673,8 @@ def main():
     w("extern const unsigned char RESUMES[] = {" + ",".join(str(
         0 if a not in bodies else 2 if a in reach and a not in reason else
         int(a in pawn_only or size[a] < room or resumes(amx, bodies[a], tables, ends[a]))) for a in sorted(starts)) + "};")
+    w("".join(f"Regs f{f:x}(ucell at, ucell frm, ucell stk, ucell pri, ucell alt);\n" for f in sorted(set(points_of.values()))) +
+      "extern const PointDef POINTS[] = {" + "".join(f"{{{t}u,f{f:x}}}," for t, f in sorted(points_of.items())) + f"{{0,0}}}};\nextern const int POINT_COUNT = {len(points_of)};")
     w("const PublicDef PUBLICS[] = {" + "".join(f'{{"{n}",f{a:x},{a}u,1,0}},' for n, a in amx.publics) + "{0,0,0,0,0}};")
     w(f"const PublicFn MAIN = {'f%x' % amx.main if amx.main in starts else '0'};")
     open(dst, "w").write("\n".join(out) + "\n")

@@ -1179,7 +1179,9 @@ static void readSymbols(Script &s, const std::string &path, void *inside) {
 			const char *name = &file[names.sh_offset + symbol.st_name]; // "_Z4f14cj", and maybe ".cold" or similar
 			unsigned length = 0, address = 0;
 			int read = 0;
-			if (sscanf(name, "_Z%uf%xj%n", &length, &address, &read) != 2 || !read || (name[read] && name[read] != '.')) continue;
+			if (sscanf(name, "_Z%uf%xj%n", &length, &address, &read) != 2 || !read) continue;
+			if (!strncmp(name + read, "jjjj", 4)) read += 4; // the version that goes on after a pause
+			if (name[read] && name[read] != '.') continue;
 			s.compiled.push_back({ (uintptr_t)base + symbol.st_value, (uintptr_t)base + symbol.st_value + symbol.st_size, address });
 		}
 	}
