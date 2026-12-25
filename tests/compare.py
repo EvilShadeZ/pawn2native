@@ -23,7 +23,7 @@ TESTS = {"test": ("hello from pawn", "before bad index"), "tricks": ("tricks sta
          "rewrite": ("rewrite start", "before bad index"), "server": ("server start", "before bad index"),
          "errors": ("Bounds", "ERRORS done 1"),
          "opcodes": ("opcodes start", "opcodes end"), "changes": ("changes start", "changes end"),
-         "maths": ("maths start", "Native function failed")}
+         "maths": ("maths start", "Native function failed"), "nested": ("nested start", "nested end")}
 
 
 def build(server, work, target):
