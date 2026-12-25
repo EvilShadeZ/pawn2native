@@ -102,6 +102,11 @@ YIELDS = re.compile(r"^(task_(wait|detach|detach_bound)|wait_(ms|ticks)|thread_(
                     r"amx_(alloc|commit|fork|fork_end|free|parallel_begin|parallel_end|tailcall))$")
 
 
+# g++ -O2 is very slow on thousands of checks in a row (44 s for 7600). A function without loops that has this many goes
+# in a file of its own, compiled with less optimisation: each of its instructions runs once per call at most.
+MANY_CHECKS = 2000
+
+
 class Amx:
     def __init__(self, path):
         b = open(path, "rb").read()
@@ -126,19 +131,30 @@ class Amx:
 
 def expand(raw, count):
     """Undo compact encoding: 7 bits per byte, most significant first, bit 6 of the first is the sign."""
-    out, i = [], 0
-    while i < len(raw):
-        v = -1 if raw[i] & 0x40 else 0
-        while True:
-            c = raw[i]
-            i += 1
+    out = []
+    for m in re.finditer(rb"\0+|[\x80-\xff]*[\0-\x7f]", raw):  # a run of zeros, or one number
+        if raw[m.start()] == 0:
+            out += [0] * len(m[0])
+            continue
+        v = -1 if m[0][0] & 0x40 else 0
+        for c in m[0]:
             v = (v << 7) | (c & 0x7F)
-            if not c & 0x80:
-                break
         out.append(v & 0xFFFFFFFF)
     if len(out) != count:
         sys.exit(f"compact decode gave {len(out)} cells, expected {count}")
     return out
+
+
+def data_hash(data):
+    """FNV-1a per cell. Data is mostly zeros, and a run of those is one multiplication."""
+    h = 2166136261
+    for m in re.finditer(rb"\0+|[^\0]+", bytes(map(bool, data))):
+        if m[0][0]:
+            for v in data[m.start():m.end()]:
+                h = ((h ^ v) * 16777619) & 0xFFFFFFFF
+        else:
+            h = h * pow(16777619, len(m[0]), 1 << 32) & 0xFFFFFFFF
+    return h
 
 
 def decode(code):
@@ -374,18 +390,18 @@ def main():
     src, dst = sys.argv[1:3]
     inline = "--no-inline-floats" not in sys.argv
     windows = "--windows" in sys.argv
+    plugin = "--plugin" in sys.argv  # leaves out the script's data, which only tests/host.cpp needs
     amx = Amx(src)
     ins, funcs, tables, stubs, starts, size, calls, reason = analyse(amx)
     out = ['#include "runtime.h"']
     w = out.append
-    h = 2166136261
-    for v in amx.data:
-        h = ((h ^ v) * 16777619) & 0xFFFFFFFF
+    h = data_hash(amx.data)
     first = {}
     for addr, name, _ in ins:
         first.setdefault(name, addr)
     w("#ifdef PLUGIN\n#define DATA nullptr\n#else")
-    w("static const ucell DATA[] = {" + ",".join(f"{v}u" for v in amx.data) + "};")
+    if not plugin:
+        w("static const ucell DATA[] = {" + ",".join(f"{v}u" for v in amx.data) + "};")
     w("NativeDef NATIVES[] = {" + "".join(f'{{"{n}",0}},' for n, _ in amx.natives) + "{0,0}};\n#endif")
     back = stub_place(ins, funcs, size, reason) or (0, 0)
     failed = stub_place(ins, funcs, size, reason, -4, back[1]) or (0, 0)
@@ -417,23 +433,20 @@ def main():
     decls = ['#include "runtime.h"'] + [f"Regs f{a:x}(ucell stk);" for a in sorted(starts)]
     room = redirect_size(ins)
     bins = [[0, i, []] for i in range(parts)] if parts > 1 else []
+    long = []  # goes to out.long.cpp
     head = out
     for start, body in sorted(funcs, key=lambda f: -len(f[1])) if bins else funcs:
         if start in reason:
             w(f"Regs f{start:x}(ucell stk) {{ return interpret({start}u, stk); }}")
             continue
-        if bins:
-            b = min(bins)
-            b[0] += len(body)
-            w = b[2].append
+        text = []
+        w = text.append
         here = {a for a, _, _ in body}
-        targets = set()
+        targets, loops = set(), False
         for a, name, args in body:
-            if name == "jump" or name in COND:
-                targets.add(args[0])
-            elif name == "switch":
-                t = tables[args[0]]
-                targets.update(t[1::2])
+            to = args[:1] if name == "jump" or name in COND else tables[args[0]][1::2] if name == "switch" else []
+            targets.update(to)
+            loops |= any(t <= a for t in to)
         # Taking more off the stack than was put on it only happens in hand-written code.
         locals_size = sum(-args[0] % (1 << 32) if args[0] >> 31 else 0 for _, name, args in body if name == "stack") + \
             4 * sum(len(args) if re.match(r"push\d", name) else 1 for _, name, args in body if name.startswith("push"))
@@ -492,6 +505,14 @@ def main():
             w(f"L{t:x}:;")
         w("halt(1001); }")
         w = head.append
+        if plugin and not loops and sum(line.count("CHK(") for line in text) > MANY_CHECKS:
+            long += text
+        elif bins:
+            b = min(bins)
+            b[0] += len(body)
+            b[2] += text
+        else:
+            head += text
 
     # Every function's entry is redirected, so interpreted code also ends up in the compiled versions.
     # Functions that stay interpreted, or are too small for the redirect, are listed without code (0).
@@ -506,6 +527,8 @@ def main():
     w("const PublicDef PUBLICS[] = {" + "".join(f'{{"{n}",f{a:x},{a}u,1,0}},' for n, a in amx.publics) + "{0,0,0,0,0}};")
     w(f"const PublicFn MAIN = {'f%x' % amx.main if amx.main in starts else '0'};")
     open(dst, "w").write("\n".join(out) + "\n")
+    if long:
+        open(f"{dst.removesuffix('.cpp')}.long.cpp", "w").write("\n".join(decls + long) + "\n")
     for _, i, text in bins:
         open(f"{dst.removesuffix('.cpp')}.{i + 1}.cpp", "w").write("\n".join(decls + text) + "\n")
     print(f"{len(funcs)} functions, {len(ins)} instructions, code {len(amx.code) * 4} bytes, "
