@@ -27,7 +27,7 @@ CRASH = ("The server crashed while crash-d3 was running: invalid memory access| 
 
 def build(server, work, target):
     qawno = server / "qawno"
-    for name in ("errors-d3", "errors-d0", "crash-d3", "slow-d0", "profile-d3"):
+    for name in ("errors-d3", "errors-d0", "crash-d3", "slow-d1", "profile-d3", "mistakes-d3", "mistakes-d1"):
         source, level = name.split("-")
         env = dict(compare.os.environ, LD_LIBRARY_PATH=str(qawno))
         subprocess.run([str(c) for c in (qawno / ("pawncc.exe" if WINDOWS else "pawncc"), HERE / f"{source}.pwn", f"-i{qawno / 'include'}",
@@ -51,12 +51,75 @@ def check(label, lines, expected, same=None):
     return bool(missing or differ)
 
 
+def index(value, size):
+    return f"array index out of bounds|  Index {value}, but the array has {size} elements (0 to {size - 1})"
+
+
+# Every report of mistakes.pwn in order: the callback, the error, and the functions of -d3 without their lines.
+MISTAKES = [
+    ("OnGameModeInit", index(-1, 10), ["OnGameModeInit ()"]),
+    ("ReadBelow", index(-1, 10), ["ReadAt (i=-1)", "ReadBelow ()"]),
+    ("ReadAbove", index(10, 10), ["ReadAt (i=10)", "ReadAbove ()"]),
+    ("ReadFarBelow", index(-2147483648, 10), ["ReadAt (i=-2147483648)", "ReadFarBelow ()"]),
+    ("ReadFarAbove", index(2147483647, 10), ["ReadAt (i=2147483647)", "ReadFarAbove ()"]),
+    ("WriteBelow", index(-1, 10), ["WriteAt (i=-1, value=5)", "WriteBelow ()"]),
+    ("WriteAbove", index(10, 10), ["WriteAt (i=10, value=5)", "WriteAbove ()"]),
+    ("LocalBelow", index(-1, 5), ["Local (i=-1)", "LocalBelow ()"]),
+    ("LocalAbove", index(5, 5), ["Local (i=5)", "LocalAbove ()"]),
+    ("RowBelow", index(-1, 3), ["Grid (row=-1, column=0)", "RowBelow ()"]),
+    ("RowAbove", index(3, 3), ["Grid (row=3, column=0)", "RowAbove ()"]),
+    ("ColumnBelow", index(-1, 4), ["Grid (row=1, column=-1)", "ColumnBelow ()"]),
+    ("ColumnAbove", index(4, 4), ["Grid (row=1, column=4)", "ColumnAbove ()"]),
+    ("TextAbove", index(16, 16), ["Letter (i=16)", "TextAbove ()"]),
+    ("OneAbove", index(1, 1), ["One (i=1)", "OneAbove ()"]),
+    ("NoPlayer", index(65535, 1000), ["Score (playerid=65535)", "NoPlayer ()"]),
+    ("LoopTooFar", index(10, 10), ["LoopTooFar ()"]),
+    ("DivideByZero", "division by zero", ["Divide (a=7, b=0)", "DivideByZero ()"]),
+    ("RemainderOfZero", "division by zero", ["Remainder (a=7, b=0)", "RemainderOfZero ()"]),
+    ("EndlessRecursion", "out of stack memory", ["Forever (n="]),
+    ("FiveDeep", index(10, 10), ['Fifth (i=10, name="Bob")', "Fourth (i=9)", "Third (i=8, part=1.500000)", "Second (i=7)", "First (i=6)", "FiveDeep ()"]),
+    ("InsideCall", index(11, 10), ["ReadAt (i=11)", "InsideCall ()", "OuterCall ()"]),
+    ("InsideRemote", index(12, 10), ["ReadAt (i=12)", "InsideRemote ()", "OuterRemote ()"]),
+    ("TwoCallsDeep", index(13, 10), ["ReadAt (i=13)", "TwoCallsDeep ()", "MiddleCall ()", "TopCall ()"]),
+]
+
+
+def mistakes(label, script, text):
+    """Each mistake is reported once, in order, with the right error, index, callback, functions, values and line."""
+    source = (HERE / "mistakes.pwn").read_text().splitlines()
+    line = {name: n for n, l in enumerate(source, 1) if "// fails:" in l for name in l.split("// fails:")[1].split()}
+    found = "|".join(report(text)).split("|Error in ")
+    found[0] = found[0].removeprefix("Error in ")
+    bad = [] if len(found) == len(MISTAKES) else [f"{len(found)} reports, expected {len(MISTAKES)}"]
+    for one, (name, error, functions) in zip(found, MISTAKES):
+        wanted = [f"{script}: {error}", f"|  Callback: {name}"]
+        if script.endswith("-d3"):
+            wanted += [f"|  #{i} {f}" for i, f in enumerate(functions)]
+            first = next((l for l in one.split("|") if l.startswith("  #0 ")), "")
+            if not first.endswith(f"at mistakes.pwn:{line[name]}"):
+                bad.append(f"{name}: wrong line, expected {line[name]}: {first}")
+        elif "#0" in one:
+            bad.append(f"{name}: functions without debug information")
+        bad += [f"{name}: missing {w!r}" for w in wanted if w not in one]
+    for l in ("BothEnds is fine", "OuterCall goes on", "OuterRemote goes on", "MiddleCall goes on", "TopCall goes on"):
+        if text.count(l) != (2 if l.startswith("Both") else 1):
+            bad.append(f"the script should have printed: {l}")
+    if "not reached" in text:
+        bad.append("a function went on after its error")
+    print(f"mistakes, {script}, {label}: {'FAILED' if bad else f'ok, {len(found)} reports'}", flush=True)
+    if bad:
+        print("\n".join([*bad, "report:", *report(text)]))
+    return bool(bad)
+
+
 def slow(label, text, also=()):
     lines = report(text)
-    names = [re.match(r"Slow callback: (\w+) in slow-d0 took (\d+\.\d) ms$", l) for l in lines if l.startswith("Slow callback")]
+    names = [re.match(r"Slow callback: (\w+) in slow-d1 took (\d+\.\d) ms$", l) for l in lines if l.startswith("Slow callback")]
     first = {m[1]: float(m[2]) for m in names[::-1] if m}
-    ok = all(names) and [m[1] for m in names] == ["SlowAlone", "SlowOuter", "SlowSum", "SlowOften", "SlowOften"] and \
-        all(20 <= ms < 100 for ms in first.values()) and sum("of that in SlowInner in slow-d0" in l for l in lines) == 1 and \
+    order = [m[1] for m in names if m and (m[1] != "Almost" or "Almost took too long" not in text)]
+    ok = all(names) and order == ["SlowAlone", "SlowNatives", "SlowOuter", "SlowError", "SlowSum", "SlowOften", "SlowOften"] and \
+        sum(l == "Error in slow-d1: array index out of bounds" for l in lines) == 1 and "not reached" not in text and \
+        all(20 <= ms < 100 for ms in first.values()) and sum("of that in SlowInner in slow-d1" in l for l in lines) == 1 and \
         sum("of that in" in l for l in lines) == 1 and any("more times since the last warning" in l for l in lines) and "SLOW done" in text
     print(f"slow callbacks, {label}: {'ok' if ok else 'FAILED'}", flush=True)
     if not ok:
@@ -91,8 +154,11 @@ def main():
         pawn = report(serve(server, work, name, "ERRORS done 1", components=[component]))
         bad += check(f"{name}, Pawn", pawn, expected)
         bad += check(f"{name}, compiled", report(serve(server, work, name, "ERRORS done 1", loader, work / "plain" / (name + EXT), components=[component])), expected, pawn)
-    for label, script in (("Pawn", None), ("compiled", work / "plain" / ("slow-d0" + EXT))):
-        bad += slow(label, serve(server, work, "slow-d0", "SLOW done", loader if script else None, script, components=[component], settings={"slow_callback_ms": 20}))
+    for name in ("mistakes-d3", "mistakes-d1"):  # not -d0: with that, Pawn doesn't check indexes at all
+        for label, script in (("Pawn", None), ("compiled", work / "plain" / (name + EXT))):
+            bad += mistakes(label, name, serve(server, work, name, "MISTAKES done", loader if script else None, script, components=[component]))
+    for label, script in (("Pawn", None), ("compiled", work / "plain" / ("slow-d1" + EXT))):
+        bad += slow(label, serve(server, work, "slow-d1", "SLOW done", loader if script else None, script, components=[component], settings={"slow_callback_ms": 20}))
         script = script and work / "plain" / ("profile-d3" + EXT)
         if not WINDOWS or not script:  # compiled functions have no names on Windows
             bad += profile(label, serve(server, work, "profile-d3", "PROFILE done", loader if script else None, script, components=[component]))
