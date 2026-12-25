@@ -128,11 +128,11 @@ def linux(output, loader):
 
     program("usr/bin/python3", Path(sys.executable).resolve())
     program("usr/bin/g++", shutil.which("g++"))
-    for name in ("as", "ld"):
-        program(f"usr/bin/{name}", shutil.which(name))
     for name in ("cc1plus", "collect2"):
         where = Path(run("g++", f"-print-prog-name={name}").strip())
         program(str(where).lstrip("/"), where)
+    for name in ("as", "ld"):  # next to those, where g++ looks before it takes anything installed
+        program(f"{where.parent}/{name}".lstrip("/"), shutil.which(name))
     plugin = where.with_name("liblto_plugin.so")
     add(str(plugin).lstrip("/"), plugin)
     origins.append(plugin)
@@ -207,6 +207,17 @@ https://github.com/EvilShadeZ/pawn2native/issues.
 """
 
 
+# Next to a program that has none inside, Windows reads this file: without it, folder names with letters outside the
+# computer's own code page (a user called Jānis on an English Windows) don't work.
+MANIFEST = b"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings><activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage></windowsSettings>
+  </application>
+</assembly>
+"""
+
+
 def dlls(program):
     return re.findall(r"DLL Name: (\S+)", run("objdump", "-p", program))
 
@@ -223,6 +234,8 @@ def windows(output, loader, mingw, python):
     programs += [libexec / n for n in ("cc1plus.exe", "collect2.exe", "liblto_plugin.dll")]
     for f in programs:  # grows while the DLLs that the DLLs need are found
         add(f"mingw32/{f.relative_to(mingw).as_posix()}", f)
+        if f.suffix == ".exe" and b"activeCodePage" not in f.read_bytes():
+            files[f"mingw32/{f.relative_to(mingw).as_posix()}.manifest"] = FILE, MANIFEST
         programs += [d for d in (mingw / "bin" / name for name in dlls(f)) if d.exists() and d not in programs]
     add(f"mingw32/lib/gcc/i686-w64-mingw32/{version}/libgcc.a", mingw / f"lib/gcc/i686-w64-mingw32/{version}/libgcc.a")
     for name in ("msvcrt", "kernel32", "ucrtbase"):

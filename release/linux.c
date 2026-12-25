@@ -133,6 +133,7 @@ int main(int argc, char **argv) {
 		char *folder = unpacked(fd, &t), *bin = join(folder, "usr/bin"), *path = getenv("PATH");
 		setenv("PATH", path && *path ? join(join(bin, ":"), path) : bin, 1);
 		setenv("PYTHONNOUSERSITE", "1", 1);
+		setenv("LC_ALL", "C.UTF-8", 1); // needs no files of the computer
 		setenv("PAWN2NATIVE_PACKED", argv[0], 1);
 		args[k++] = join(bin, "/python3");
 		args[k++] = "-B";
