@@ -384,7 +384,7 @@ static int stopped(AMX *amx, int err, const char *name, ucell base, cell reset_s
 			else suggest(amx, false);
 			amx->pri = (cell)g_where.pri; amx->alt = 0;
 			amx->reset_stk = reset_stk; amx->reset_hea = reset_hea;
-			return err == SLEEPS ? DIRECT_CONTINUE : SLEEP;
+			return err == SLEEPS ? (int)DIRECT_CONTINUE : (int)SLEEP;
 		}
 		logprintf("[pawn2native] " SCRIPT_NAME ": '%s' tried to pause, but '%s' can't continue in Pawn", name, why);
 		if (err == PAUSED) suggest(amx, true);

@@ -1566,7 +1566,11 @@ static Lines describeFrozen(double ms) {
 		Trace trace(sample.frames, sample.frames + std::min(sample.depth, room));
 		functions = describe(s, trace, sample.exact);
 		// It goes on while this reads the values. Leave out those of functions that ended.
-		bool changed = !takeSample(later, WARNING) || later.script != &s || later.depth != sample.depth;
+		bool changed = true;
+		for (int i = 0; i < 20 && changed; i++) { // compiled code can be between two natives just then
+			if (i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			changed = !takeSample(later, WARNING) || later.script != &s || later.depth != sample.depth;
+		}
 		for (size_t i = 0; i < trace.size(); i++) {
 			if (!changed && later.frames[i].frm == trace[i].frm && functionAt(s, later.frames[i].address) == functionAt(s, trace[i].address)) continue;
 			trace[i].frm = 0;

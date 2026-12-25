@@ -43,7 +43,7 @@ DOC = __doc__.replace("python3 pawn2native.py", PACKED).split("\nNeeds g++.")[0]
 
 
 def run(*cmd):
-    r = subprocess.run([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    r = subprocess.run([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")  # g++ writes file names in UTF-8
     if r.returncode:
         sys.exit(r.stdout[-3000:] or f"{cmd[0]} failed")
     return r.stdout
