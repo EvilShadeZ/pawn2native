@@ -27,7 +27,7 @@ CRASH = ("The server crashed while crash-d3 was running: invalid memory access| 
 
 def build(server, work, target):
     qawno = server / "qawno"
-    for name in ("errors-d3", "errors-d0", "crash-d3", "slow-d1", "profile-d3", "mistakes-d3", "mistakes-d1"):
+    for name in ("errors-d3", "errors-d0", "crash-d3", "slow-d1", "profile-d3", "mistakes-d3", "mistakes-d1", "dropin-d3", "dropin-d0"):
         source, level = name.split("-")
         env = dict(compare.os.environ, LD_LIBRARY_PATH=str(qawno))
         subprocess.run([str(c) for c in (qawno / ("pawncc.exe" if WINDOWS else "pawncc"), HERE / f"{source}.pwn", f"-i{qawno / 'include'}",
@@ -112,6 +112,52 @@ def mistakes(label, script, text):
     return bool(bad)
 
 
+# What dropin.pwn has to print: the texts for scripts are laid out like the crashdetect plugin's. "~" is an address.
+HANDLER = "OnRuntimeError {0}, suppress 0|OnRuntimeError: GetBacktrace returned 1|AMX backtrace:|#0 native GetBacktrace () in pawn2native-crashdetect|" \
+    "#1 ~ in Show (what[]=@~ \"OnRuntimeError\") at dropin.pwn:41|#2 ~ in public OnRuntimeError (code={0}, &bool:suppress=@~ false) at dropin.pwn:65|"
+DROPIN = [
+    "flags 3, long call time 50000|Info goes on",
+    "Inner: GetBacktrace returned 1|AMX backtrace:|#0 native GetBacktrace () in pawn2native-crashdetect|#1 ~ in Show (what[]=@~ \"Inner\") at dropin.pwn:41|"
+    "#2 ~ in Inner (value=5, name[]=@~ \"Bob\", Float:part=1.500000) at dropin.pwn:45|#3 ~ in Outer (value=4) at dropin.pwn:46|#4 ~ in public Backtraces () at dropin.pwn:81|"
+    "[crashdetect] AMX backtrace:|[crashdetect] #0 native PrintBacktrace () in pawn2native-crashdetect|[crashdetect] #1 ~ in Inner (value=5, name[]=@~ \"Bob\", Float:part=1.500000) at dropin.pwn:45|",
+    "#2 ~ in InPawn (value=8) at dropin.pwn:54|#3 ~ in CallsPawn (value=8) at dropin.pwn:57|#4 ~ in public Backtraces () at dropin.pwn:82|",
+    "#2 ~ in public FromNative (n=3) at dropin.pwn:60|#3 native CallLocalFunction () in Pawn|#4 ~ in public Backtraces () at dropin.pwn:83|",
+    "small: 1|small is \"AMX backtrace:|#0 n\", 19 letters|GetNativeBacktrace: 1|has text: 1|before PrintNativeBacktrace|[crashdetect] Native backtrace:|after PrintNativeBacktrace|",
+    "old names: 1|",
+    "|Plain|" + HANDLER.format(4) + "#3 ~ in Read (i=50) at dropin.pwn:36|#4 ~ in public Plain () at dropin.pwn:71|[crashdetect] Error in dropin-d3: array index out of bounds|",
+    "|Hidden|" + HANDLER.format(4) + "#3 ~ in Read (i=51) at dropin.pwn:36|#4 ~ in public Hidden () at dropin.pwn:72|Division|",
+    HANDLER.format(11) + "#3 ~ in Divide (a=7, b=0) at dropin.pwn:37|#4 ~ in public Division () at dropin.pwn:73|[crashdetect] Error in dropin-d3: division by zero|",
+    "|Recursion|" + HANDLER.format(3), "[crashdetect] Error in dropin-d3: out of stack memory",
+    "|Nested|Plain|" + HANDLER.format(4) + "#3 ~ in Read (i=50) at dropin.pwn:36|#4 ~ in public Plain () at dropin.pwn:71|#5 native CallLocalFunction () in Pawn|"
+    "#6 ~ in public Nested () at dropin.pwn:76|[crashdetect] Error in dropin-d3: array index out of bounds|",
+    "|Nested goes on|Again|" + HANDLER.format(4) + "#3 ~ in Read (i=52) at dropin.pwn:36|#4 ~ in public Again () at dropin.pwn:77|an error in OnRuntimeError|"
+    "[crashdetect] Error in dropin-d3: array index out of bounds|[crashdetect]   Index 77, but",
+]
+DROPIN_D0 = ["#2 ~ in ?? (5, 244, 1069547520) in dropin-d0.amx|#3 ~ in ?? (4) in dropin-d0.amx|#4 ~ in public Backtraces () in dropin-d0.amx|",
+             "#3 ~ in ?? (7, 0) in dropin-d0.amx|#4 ~ in public Division () in dropin-d0.amx|[crashdetect] Error in dropin-d0: division by zero|"]
+
+
+def dropin(name, texts):
+    """OnRuntimeError and the backtrace functions, the same for Pawn and compiled."""
+    bad, seen = 0, []
+    for label, text in texts:
+        lines = [l for l in text[text.find("flags "):].splitlines() if not l.startswith(("[pawn2native]", "SetTimer(")) and "+0x" not in l]
+        joined = "|".join(lines)
+        for pattern, new in ((r"(#\d+ |@)[0-9a-f]{8}", r"\1~"), (r", length \d+", ""), (r"\.(so|dll)\b", ""), (r":\d+-\d+, exact line not known", ":82")):
+            joined = re.sub(pattern, new, joined)
+        missing = [e for e in (DROPIN if name.endswith("d3") else DROPIN_D0) if e not in joined]
+        if "DROPIN done" not in joined or name.endswith("d3") and "not reached" in joined:
+            missing.append("the end of the script, or it went on after an error")
+        # After endless recursion the depth differs by one.
+        seen.append([l for l in joined.split("|") if "Forever" not in l and "more ..." not in l and not re.search(r"\?\? \(\d+\)", l)])
+        differ = [l for l in difflib.ndiff(seen[0], seen[-1]) if l[0] in "+-"]
+        print(f"{name}, {label}: {'FAILED' if missing or differ else 'ok'}", flush=True)
+        if missing or differ:
+            print("\n".join(["missing:", *missing, "different from Pawn:", *differ]))
+            bad += 1
+    return bad
+
+
 def slow(label, text, also=()):
     lines = report(text)
     names = [re.match(r"Slow callback: (\w+) in slow-d1 took (\d+\.\d) ms$", l) for l in lines if l.startswith("Slow callback")]
@@ -157,6 +203,9 @@ def main():
     for name in ("mistakes-d3", "mistakes-d1"):  # not -d0: with that, Pawn doesn't check indexes at all
         for label, script in (("Pawn", None), ("compiled", work / "plain" / (name + EXT))):
             bad += mistakes(label, name, serve(server, work, name, "MISTAKES done", loader if script else None, script, components=[component]))
+    for name in ("dropin-d3", "dropin-d0"):
+        bad += dropin(name, [(label, serve(server, work, name, "DROPIN done", loader if script else None, script, components=[component], settings={"slow_callback_ms": 50}))
+                             for label, script in (("Pawn", None), ("compiled", work / "plain" / (name + EXT)))])
     for label, script in (("Pawn", None), ("compiled", work / "plain" / ("slow-d1" + EXT))):
         bad += slow(label, serve(server, work, "slow-d1", "SLOW done", loader if script else None, script, components=[component], settings={"slow_callback_ms": 20}))
         script = script and work / "plain" / ("profile-d3" + EXT)

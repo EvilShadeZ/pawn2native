@@ -192,6 +192,8 @@ def blocker(amx, name, args):
         return nat if YIELDS.match(nat) and not WAITS.match(nat) else None
     if name == "halt" and args[0] == 0:
         return "stops the script without an error"
+    if name == "lctrl" and args[0] in (254, 255):
+        return "asks for crashdetect"  # only the interpreter can answer, or pawn2native-crashdetect in its place
     if name in ("lctrl", "sctrl") and args[0] == 6 or name in (
             "none", "ret", "call.pri", "jrel", "sysreq.pri", "jump.pri", "file", "line", "symbol", "srange", "symtag"):
         return " ".join([name] + [str(v) for v in args])
