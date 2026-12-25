@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <csignal>
 #include <cstdarg>
 #include <cstdio>
@@ -80,6 +81,7 @@ struct Running { // one amx_Exec, kept on the C stack
 	int index;
 	cell stk, cip, frm; // of the AMX when it started, so of the function that was running before
 	Running *outer;
+	volatile ucell *top = nullptr; // see run(): the interpreter's variables are at a fixed distance
 	// After a native ran another callback in this script, the AMX still says where that one ended. Then the place is the one before.
 	cell endCip = -1, endFrm = 0, beforeCip = 0, beforeFrm = 0;
 	const Lines *failed = nullptr; // it stopped with an error, and this is what was running. Only while OnRuntimeError runs
@@ -88,7 +90,7 @@ struct Running { // one amx_Exec, kept on the C stack
 		return { cell(amx->cip), cell(amx->frm) };
 	}
 };
-static Running *g_running;
+static std::atomic<Running *> g_running; // changed by the main thread only
 static inline Running begin(AMX *amx, int index, Running *outer) {
 	Running r = { amx, index, amx->stk, amx->cip, amx->frm, outer };
 	if (outer && outer->amx == amx) { // a second callback from the same native
@@ -481,6 +483,7 @@ NOINLINE static void copyLeftover(volatile ucell *top) {
 // All calls of the original go through here, so that the distance to its variables is always the same.
 NOINLINE static int run(AMX *amx, cell *result, int index) {
 	volatile ucell top = 0;
+	g_running.load(std::memory_order_relaxed)->top = &top;
 	const int error = g_exec(amx, result, index);
 	if (UNLIKELY(error && error != AMX_ERR_SLEEP)) copyLeftover(&top);
 	return error;
@@ -697,7 +700,7 @@ static Lines backtraceNow() {
 	Lines lines;
 	std::map<AMX *, std::pair<cell, cell>> state; // see printOuter()
 	const Running *inner = nullptr;
-	for (const Running *r = g_running; r; inner = r, r = r->outer) {
+	for (const Running *r = g_running.load(); r; inner = r, r = r->outer) {
 		Script *s = find(r->amx);
 		if (!s) break;
 		if (r->failed) lines.insert(lines.end(), r->failed->begin(), r->failed->end());
@@ -845,11 +848,11 @@ NOINLINE static void report(Running &r, int error) {
 
 static int execHook(AMX *amx, cell *result, int index) {
 	if (UNLIKELY(thisThread() != g_thread || (amx->flags & AMX_FLAG_BROWSE))) return g_exec(amx, result, index);
-	Running r = begin(amx, index, g_running);
-	g_running = &r;
+	Running r = begin(amx, index, g_running.load(std::memory_order_relaxed));
+	g_running.store(&r, std::memory_order_release);
 	const int error = run(amx, result, index);
 	if (UNLIKELY(fails(error))) report(r, error);
-	g_running = r.outer;
+	g_running.store(r.outer, std::memory_order_release);
 	end(r);
 	return error;
 }
@@ -1016,6 +1019,8 @@ template <int CELLS> NOINLINE static void measure(ExecFn run, Places &places) {
 }
 static void calibrate(ExecFn run, Places &places) {
 	places = Places();
+	Running nothing = {}, *const before = g_running; // run() writes in it
+	g_running = &nothing;
 	measure<1>(run, places);
 	measure<2>(run, places);
 	measure<3>(run, places);
@@ -1024,21 +1029,18 @@ static void calibrate(ExecFn run, Places &places) {
 	measure<6>(run, places);
 	measure<7>(run, places);
 	measure<8>(run, places);
+	g_running = before;
 }
 
-// ---- Profile ----
+// ---- What the main thread is doing ----
 
-// "profile 60" in the console: for that long, a second thread looks about 1000 times a second what the main thread is doing.
-// Nothing of this is active before. On Linux it looks with a signal, but only while a script is running, and not while the main
-// thread is waiting for something, because a signal can end that early. On Windows it stops the main thread for a moment.
+// For a second thread that looks at the main one: the profile, and the warning about a frozen server. On Linux it looks with a
+// signal, but only while a script is running, and not while the main thread is waiting for something, because a signal can end
+// that early. On Windows it stops the main thread for a moment.
 
 static int plainHook(AMX *amx, cell *result, int index) { return g_exec(amx, result, index); }
 
-struct Profiled : Running {
-	Script *script;
-	volatile ucell *top; // see run(): the interpreter's variables are at a fixed distance
-};
-static std::atomic<Profiled *> g_profiled;
+static std::atomic<Running *> g_profiled; // like g_running, but only during a profile
 static ExecFn g_notProfiled; // what g_exec was before
 static Places g_live; // the same for profiledExec()
 static uintptr_t g_stackTop; // of the main thread
@@ -1051,8 +1053,9 @@ static bool g_measuring; // calibrate() is running
 NOINLINE static int profiledExec(AMX *amx, cell *result, int index) {
 	volatile ucell top = 0;
 	if (UNLIKELY(thisThread() != g_thread)) return g_notProfiled(amx, result, index);
-	Profiled *outer = g_profiled.load(std::memory_order_relaxed);
-	Profiled r = { begin(amx, index, outer), find(amx), &top };
+	Running *outer = g_profiled.load(std::memory_order_relaxed);
+	Running r = begin(amx, index, outer);
+	r.top = &top;
 	g_profiled.store(&r, std::memory_order_release);
 	const int error = g_notProfiled(amx, result, index);
 	if (UNLIKELY(g_measuring)) copyLeftover(&top);
@@ -1066,10 +1069,18 @@ struct Sample {
 	Script *script;
 	int callbacks;
 	struct { Script *script; int index; } callback[12]; // from the inside to the outside
+	// Only for the warning, and only if they are known:
+	Frame frames[24];
+	int depth;  // can be more than there is room for
+	bool exact; // whether frames[0].address is the instruction, not only the function
 };
+// Which of the two lists to look at, and where the interpreter's variables are for it.
+struct View { const std::atomic<Running *> *running; const Places *places; bool frames; };
+static const View PROFILE = { &g_profiled, &g_live, false }, WARNING = { &g_running, &g_places, true };
+struct Registers { uintptr_t eip = 0, esp = 0, other[7] = {}; };
 // Copies what is running, if there can be one at that place. The profiler's thread can read it while it is changing. The copy may
 // then be nonsense, but everything above a running callback is always there to read, so callers only follow these upwards.
-static bool copyRunning(const void *p, Profiled &copy) {
+static bool copyRunning(const void *p, Running &copy) {
 	const uintptr_t at = (uintptr_t)p;
 	if (!p || (at & 3) || at > g_stackTop - sizeof copy) return false;
 	memcpy(&copy, p, sizeof copy);
@@ -1083,37 +1094,51 @@ static const Script::Compiled *compiledAt(const Script &s, uintptr_t at) {
 	const Script::Compiled *next = std::upper_bound(first, last, at, [](uintptr_t a, const Script::Compiled &c) { return a < c.from; });
 	return next != first && at < next[-1].to ? next - 1 : nullptr;
 }
-struct Nowhere { void push_back(Frame) {} };
+struct FramesOf { // for follow()
+	Sample &sample;
+	void push_back(Frame f) { if (sample.depth < (int)(sizeof sample.frames / sizeof *sample.frames)) sample.frames[sample.depth] = f; sample.depth++; }
+};
+static Script *listed(AMX *amx) {
+	for (Script *s : g_scripts) if (s->amx == amx) return s;
+	return nullptr;
+}
 
 // What the main thread is doing: it is stopped at eip, or waiting for something if that is 0. This can run in the middle of
 // anything, so it only reads, and uses no memory of its own.
-static void look(Sample &sample, uintptr_t eip, uintptr_t esp) {
-	const void *const place = g_profiled.load(std::memory_order_acquire);
-	Profiled running, outer;
+static void look(Sample &sample, const View &view, const Registers &registers) {
+	const uintptr_t eip = registers.eip, esp = registers.esp;
+	const void *const place = view.running->load(std::memory_order_acquire);
+	Running running, outer;
 	sample.kind = Sample::IDLE;
-	sample.callbacks = 0;
+	sample.callbacks = sample.depth = 0;
+	sample.exact = false;
 	if (!copyRunning(place, running)) return;
-	const Profiled *const r = &running;
-	Script *s = sample.script = r->script;
+	const Running *const r = &running;
+	Script *s = sample.script = listed(r->amx);
 	sample.kind = Sample::UNKNOWN;
 	const void *at = place;
-	for (Profiled o = running; sample.callbacks < 12; o = outer) {
+	for (Running o = running; sample.callbacks < 12; o = outer) {
 		const void *next = o.outer;
 		const bool more = next > at && copyRunning(next, outer);
 		// compiled code that runs a Pawn function is no callback
-		if (!(o.index == AMX_EXEC_CONT && more && outer.amx == o.amx)) sample.callback[sample.callbacks++] = { o.script, o.index };
+		if (!(o.index == AMX_EXEC_CONT && more && outer.amx == o.amx)) sample.callback[sample.callbacks++] = { listed(o.amx), o.index };
 		if (!more) break;
 		at = next;
 	}
 	if (!s) return;
-	if (!eip) { // only natives wait
-		if (std::find(g_scripts.begin(), g_scripts.end(), s) == g_scripts.end() || s->amx != r->amx) return;
+	FramesOf frames = { sample };
+	auto inNative = [&] {
+		const auto at = r->place();
 		sample.kind = Sample::NATIVE;
-		sample.address = r->place().first;
-		return;
-	}
+		sample.address = at.first;
+		if (!view.frames || !isCode(r->amx, at.first)) return;
+		sample.exact = follow(*r, at.first - 4, at.second, frames);
+		if (!sample.exact) sample.depth = 0;
+	};
+	if (!eip) return inNative(); // only natives wait
+	if (!r->top) return;
 	const bool ready = s->ready.load(std::memory_order_acquire);
-	const int liveFrm = g_live.frm[way(r->top)];
+	const int liveFrm = view.places->frm[way(r->top)];
 	const bool started = liveFrm < 0 || esp <= (uintptr_t)(r->top - 1 - liveFrm); // the interpreter has its variables
 	const bool module = ready && eip >= s->moduleFrom && eip < s->moduleTo;
 	bool library = false;
@@ -1139,18 +1164,26 @@ static void look(Sample &sample, uintptr_t eip, uintptr_t esp) {
 		sample.kind = Sample::FUNCTION;
 		sample.address = publicAddress(r->amx, r->index);
 	} else if (!interpreter && !module) { // everything else that a script calls is a native
-		sample.kind = Sample::NATIVE;
-		sample.address = r->place().first;
+		inNative();
 	} else if (liveFrm >= 0) {
 		const cell frm = (cell)r->top[-1 - liveFrm];
-		Nowhere nowhere;
-		if (!isMemory(r->amx, frm) || !follow(*r, 0, frm, nowhere)) return;
+		if (!isMemory(r->amx, frm) || !follow(*r, 0, frm, frames)) { sample.depth = 0; return; }
 		const cell back = memory(r->amx, frm + 4);
 		if (isStub(r->amx, back)) sample.address = r->cip; // amx->cip when it started
 		else if (back && code(r->amx, back - 8) == g_opcodes[CALL]) sample.address = target(r->amx, back);
 		else if (!back && r->index >= AMX_EXEC_MAIN) sample.address = publicAddress(r->amx, r->index);
-		else return;
+		else { sample.depth = 0; return; }
 		sample.kind = Sample::FUNCTION;
+		if (!interpreter || !view.frames) { sample.depth = 0; return; } // in compiled code
+		sample.frames[0].address = sample.address;
+		const uintptr_t start = (uintptr_t)(r->amx->base + header(r->amx)->cod);
+		for (uintptr_t value : registers.other) { // one of them is where the interpreter is in the script
+			const uintptr_t at = value - start - 4;
+			if ((at & 3) || at < sample.address || at >= codeSize(r->amx) || functionAt(*s, (ucell)at) != sample.address) continue;
+			sample.frames[0].address = (ucell)at;
+			sample.exact = true;
+			break;
+		}
 	}
 }
 
@@ -1258,6 +1291,10 @@ static void readCompiled(Script &s) {
 	s.ready = true;
 }
 
+// ---- Profile ----
+
+// "profile 60" in the console: for that long, a second thread looks about 1000 times a second what the main thread is doing.
+// Nothing of this is active before.
 struct Profile {
 	int seconds = 0; // 0: no profile
 	bool started = false;
@@ -1338,7 +1375,8 @@ static void printResults(const char *title, const std::map<std::string, double> 
 
 #ifdef _WIN32
 static HANDLE g_mainThread;
-static bool prepareSampling() {
+static bool prepareMainThread() { // called by it
+	g_execFrom = (uintptr_t)g_pawn->getAmxFunctions()[7];
 	if (!g_mainThread && !DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_mainThread, 0, FALSE, DUPLICATE_SAME_ACCESS)) return false;
 	g_stackTop = __readfsdword(4);
 	const unsigned char *end = (const unsigned char *)g_execFrom; // there are a few "int3" between two functions
@@ -1349,13 +1387,14 @@ static bool prepareSampling() {
 	for (const char *name : { "ucrtbase.dll", "msvcrt.dll" }) { moduleRange(GetModuleHandleA(name), g_library[n].from, g_library[n].to); n++; }
 	return true;
 }
+static bool prepareSampling(std::string &) { return true; }
 // Nothing in here may wait for a lock while the main thread is stopped, it could have it.
-static bool takeSample(Sample &sample) {
+static bool takeSample(Sample &sample, const View &view) {
 	CONTEXT context;
-	context.ContextFlags = CONTEXT_CONTROL;
+	context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
 	if (SuspendThread(g_mainThread) == (DWORD)-1) return false;
 	const bool ok = GetThreadContext(g_mainThread, &context) != 0;
-	if (ok) look(sample, context.Eip, context.Esp);
+	if (ok) look(sample, view, { context.Eip, context.Esp, { context.Esi, context.Edi, context.Ebx, context.Ebp, context.Eax, context.Ecx, context.Edx } });
 	ResumeThread(g_mainThread);
 	return ok;
 }
@@ -1364,16 +1403,19 @@ static pid_t g_mainThread;
 static int g_state = -1; // /proc/self/task/.../syscall
 static sem_t g_taken;
 static Sample g_sample;
+static const View *g_view;
 static std::atomic<bool> g_asked;
 static bool g_handler;
 
 static void onSample(int, siginfo_t *, void *context) {
 	if (!g_asked.exchange(false)) return; // not from us
 	const greg_t *registers = ((ucontext_t *)context)->uc_mcontext.gregs;
-	look(g_sample, registers[REG_EIP], registers[REG_ESP]);
+	look(g_sample, *g_view, { (uintptr_t)registers[REG_EIP], (uintptr_t)registers[REG_ESP], { (uintptr_t)registers[REG_ESI], (uintptr_t)registers[REG_EDI],
+		(uintptr_t)registers[REG_EBX], (uintptr_t)registers[REG_EBP], (uintptr_t)registers[REG_EAX], (uintptr_t)registers[REG_ECX], (uintptr_t)registers[REG_EDX] } });
 	sem_post(&g_taken); // one of the few things that are allowed here
 }
-static bool prepareSampling() {
+static bool prepareMainThread() { // called by it
+	g_execFrom = (uintptr_t)g_pawn->getAmxFunctions()[7];
 	g_mainThread = (pid_t)syscall(SYS_gettid);
 	pthread_attr_t attributes;
 	void *stack;
@@ -1388,15 +1430,18 @@ static bool prepareSampling() {
 	g_execTo = g_execFrom + symbol->st_size;
 	moduleRange(dlsym(RTLD_DEFAULT, "strtol"), g_library[0].from, g_library[0].to);
 	moduleRange(dlsym(RTLD_DEFAULT, "atan2f"), g_library[1].from, g_library[1].to);
+	return true;
+}
+static bool prepareSampling(std::string &problem) {
 	if (g_state < 0) g_state = open(("/proc/self/task/" + std::to_string(g_mainThread) + "/syscall").c_str(), O_RDONLY | O_CLOEXEC);
 	char text;
-	if (g_state < 0 || pread(g_state, &text, 1, 0) != 1) { logLine("Can't make a profile: this system doesn't say what a thread is doing (/proc/self/task/.../syscall)"); return false; }
+	if (g_state < 0 || pread(g_state, &text, 1, 0) != 1) { problem = "this system doesn't say what a thread is doing (/proc/self/task/.../syscall)"; return false; }
 	if (!g_handler) { // stays for good, because without one a late signal would end the server
 		struct sigaction action = {}, before;
 		sigaction(SIGPROF, nullptr, &before);
-		if (before.sa_handler != SIG_DFL && before.sa_handler != SIG_IGN) { logLine("Can't make a profile: something else in the server is making one"); return false; }
+		if (before.sa_handler != SIG_DFL && before.sa_handler != SIG_IGN) { problem = "something else in the server is making one"; return false; }
 		stack_t other;
-		if (!sigaltstack(nullptr, &other) && (other.ss_flags & SS_DISABLE)) { // the normal one still has what copyLeftover() reads
+		if (thisThread() == g_thread && !sigaltstack(nullptr, &other) && (other.ss_flags & SS_DISABLE)) { // the normal one still has what copyLeftover() reads
 			static char memory[64 * 1024];
 			other = {};
 			other.ss_sp = memory;
@@ -1417,11 +1462,12 @@ static bool waiting() {
 	char first = 0;
 	return pread(g_state, &first, 1, 0) != 1 || first != 'r';
 }
-static bool takeSample(Sample &sample) {
-	const Profiled *running = g_profiled.load();
-	look(sample, 0, 0);
+static bool takeSample(Sample &sample, const View &view) {
+	const Running *running = view.running->load();
+	look(sample, view, {});
 	if (sample.kind == Sample::IDLE) return true; // the server's own work is never interrupted
-	if (waiting()) return waiting() && g_profiled.load() == running; // else it went on in between
+	if (waiting()) return waiting() && view.running->load() == running; // else it went on in between
+	g_view = &view;
 	g_asked = true;
 	if (syscall(SYS_tgkill, getpid(), g_mainThread, SIGPROF)) return false;
 	timespec until;
@@ -1435,6 +1481,7 @@ static bool takeSample(Sample &sample) {
 	if (g_sample.kind != Sample::IDLE) { sample = g_sample; return true; }
 	// The callback ended before the signal arrived. Without counting it, short ones would seem to take less time.
 	sample.kind = Sample::UNKNOWN;
+	sample.depth = 0;
 	if (!sample.callbacks || std::find(g_scripts.begin(), g_scripts.end(), sample.callback[0].script) == g_scripts.end()) return true;
 	AMX *amx = sample.callback[0].script->amx;
 	if (callback(amx, sample.callback[0].index) == "unknown" || sample.callback[0].index < AMX_EXEC_MAIN) return true;
@@ -1456,7 +1503,7 @@ static void profileThread() {
 		std::lock_guard<std::mutex> lock(g_scriptsLock);
 		for (Script *s : g_scripts) readCompiled(*s);
 		Sample sample;
-		const bool ok = takeSample(sample);
+		const bool ok = takeSample(sample, PROFILE);
 		const auto now = Clock::now();
 		if (!ok) continue; // its time goes to the next one
 		count(sample, std::chrono::duration<double>(now - last).count());
@@ -1472,8 +1519,12 @@ static void endSampling() {
 }
 static bool startProfile() {
 	Profile &p = g_profile;
-	g_execFrom = (uintptr_t)g_pawn->getAmxFunctions()[7];
-	if (!prepareSampling()) return false;
+	std::string problem;
+	if (!prepareMainThread()) return false;
+	if (!prepareSampling(problem)) {
+		if (!problem.empty()) logLine("Can't make a profile: %s", problem.c_str());
+		return false;
+	}
 	p.stop = p.finished = false;
 	p.total = p.busy = p.unknown = 0;
 	p.samples = 0;
@@ -1509,11 +1560,133 @@ static void finishProfile() {
 	p.seconds = 0;
 }
 
+// ---- Frozen server ----
+
+// The server does one thing at a time, so a callback that doesn't end stops everything, and none of the reports above ever comes.
+// A second thread therefore looks a few times a second whether the server still goes on. Callbacks don't get slower from that.
+static struct {
+	double limit = 5000; // in ms, "frozen_callback_ms" in config.json. 0: off
+	std::thread *thread = nullptr;
+	std::mutex lock;
+	std::condition_variable wake;
+	bool stop = false;
+	std::atomic<unsigned> ticks{ 0 }; // how often the server came round
+	std::atomic<int> warnedAfter{ 0 }; // in ms, what the last warning said. 0: not frozen
+	std::atomic<Clock::rep> since{ 0 };
+} g_frozen;
+
+static Lines describeFrozen(double ms) {
+	Lines lines;
+	std::lock_guard<std::mutex> lock(g_scriptsLock); // no script goes away while this reads it
+	std::string problem;
+	const bool can = prepareSampling(problem);
+	for (Script *s : g_scripts) readCompiled(*s);
+	Sample sample, later;
+	// Compiled code only says where it is when it calls something, so try a few times.
+	for (int i = 0; i < 20; i++) {
+		if (!can) { look(sample, WARNING, {}); sample.depth = 0; }
+		else if (!takeSample(sample, WARNING)) sample.kind = Sample::IDLE;
+		if (!can || sample.depth) break;
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+	if (sample.kind == Sample::IDLE || !sample.callbacks) return lines;
+	auto name = [](Script *s, int index) { return s ? callback(s->amx, index) + " in " + nameOf(*s) : "a script"; };
+	const auto &first = sample.callback[sample.callbacks - 1];
+	char text[64];
+	snprintf(text, sizeof text, "%.*f s, now with ", ms < 9950, ms / 1000); // it can also be many callbacks in a row
+	lines.push_back("This is taking too long, is the server frozen? Busy for " + (text + name(first.script, first.index)));
+	if (!sample.script) return lines;
+	Script &s = *sample.script;
+	if (sample.callbacks > 1) lines.push_back("  Callback: " + name(sample.callback[0].script, sample.callback[0].index));
+	const std::string native = can && sample.kind == Sample::NATIVE ? nativeBefore(s, sample.address) : "";
+	if (!native.empty()) lines.push_back("  Last native called: " + native);
+	Lines functions;
+	if (sample.depth) {
+		const int room = sizeof sample.frames / sizeof *sample.frames;
+		Trace trace(sample.frames, sample.frames + std::min(sample.depth, room));
+		functions = describe(s, trace, sample.exact);
+		// It goes on while this reads the values. Leave out those of functions that ended.
+		bool changed = !takeSample(later, WARNING) || later.script != &s || later.depth != sample.depth;
+		for (size_t i = 0; i < trace.size(); i++) {
+			if (!changed && later.frames[i].frm == trace[i].frm && functionAt(s, later.frames[i].address) == functionAt(s, trace[i].address)) continue;
+			trace[i].frm = 0;
+			functions.clear();
+		}
+		if (functions.empty()) functions = describe(s, trace, sample.exact);
+		if (sample.depth > room) functions.push_back("... " + std::to_string(sample.depth - room) + " more ...");
+	} else if (sample.kind == Sample::FUNCTION && can) functions = describe(s, { { sample.address, 0 } }, false);
+	int number = 0;
+	for (const std::string &line : functions) {
+		const size_t end = line.find('\n');
+		lines.push_back(line[0] == '.' ? "  " + line : "  #" + std::to_string(number++) + " " + line.substr(0, end));
+		if (end != std::string::npos) lines.push_back(line.substr(end + 1));
+	}
+	for (int i = 1; i < sample.callbacks; i++) lines.push_back("  Called by " + name(sample.callback[i].script, sample.callback[i].index));
+	return lines;
+}
+static void watchServer() {
+	const auto pause = std::chrono::microseconds((long long)(std::min(std::max(g_frozen.limit / 20, 10.0), 250.0) * 1000));
+	unsigned ticks = 0;
+	Script *script = nullptr;
+	int index = 0;
+	double passed = 0, next = g_frozen.limit;
+	auto last = Clock::now();
+	std::unique_lock<std::mutex> lock(g_frozen.lock);
+	while (!g_frozen.wake.wait_for(lock, pause, [] { return g_frozen.stop; })) {
+		const auto now = Clock::now();
+		const auto step = std::min<Clock::duration>(now - last, pause * 4); // the computer can have been asleep
+		last = now;
+		if (!g_running.load()) { passed = 0; next = g_frozen.limit; continue; }
+		if (g_frozen.ticks != ticks) { ticks = g_frozen.ticks; passed = 0; next = g_frozen.limit; continue; }
+		if (!ticks) { // still starting: every script gets its own time
+			Sample sample;
+			std::lock_guard<std::mutex> scripts(g_scriptsLock);
+			look(sample, WARNING, {});
+			if (sample.kind == Sample::IDLE || !sample.callbacks) { passed = 0; continue; }
+			const auto &first = sample.callback[sample.callbacks - 1];
+			if (first.script != script || first.index != index) { script = first.script; index = first.index; passed = 0; next = g_frozen.limit; continue; }
+		}
+		passed += std::chrono::duration<double, std::milli>(step).count();
+		if (passed < next) continue;
+		next = passed * 2; // not to fill the log
+		const Lines lines = describeFrozen(passed);
+		if (lines.empty() || g_frozen.ticks != ticks) continue; // it goes on already
+		if (!g_frozen.warnedAfter) g_frozen.since = (now - std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(passed))).time_since_epoch().count();
+		g_frozen.warnedAfter = std::max(1, (int)passed);
+		for (const std::string &line : lines) logLine("%s", line.c_str());
+	}
+}
+static void startWatching() {
+	if (g_frozen.limit <= 0 || g_frozen.thread || !prepareMainThread()) return;
+#ifndef _WIN32
+	sigset_t all, before; // signals for the server are not for this thread
+	sigfillset(&all);
+	pthread_sigmask(SIG_SETMASK, &all, &before);
+#endif
+	g_frozen.thread = new std::thread(watchServer);
+#ifndef _WIN32
+	pthread_sigmask(SIG_SETMASK, &before, nullptr);
+#endif
+}
+static void stopWatching() {
+	if (!g_frozen.thread) return;
+	{ std::lock_guard<std::mutex> lock(g_frozen.lock); g_frozen.stop = true; }
+	g_frozen.wake.notify_all();
+	g_frozen.thread->join();
+	delete g_frozen.thread;
+	g_frozen.thread = nullptr;
+}
+static void serverGoesOn() {
+	const double ms = std::chrono::duration<double, std::milli>(Clock::now() - Clock::time_point(Clock::duration(g_frozen.since.load()))).count();
+	g_frozen.warnedAfter = 0;
+	logLine("The server goes on, after %.1f s", ms / 1000);
+}
+
 // ---- Crashes ----
 
 static void crashed(const std::string &reason, void *address) {
 	const std::string module = moduleAt(address);
-	Running *r = thisThread() == g_thread ? g_running : nullptr;
+	Running *r = thisThread() == g_thread ? g_running.load() : nullptr;
 	Script *s = r ? find(r->amx) : nullptr;
 	if (!s) {
 		logLine("The server crashed: %s, %s", reason.c_str(), thisThread() == g_thread ? "while no script was running" : "outside the main thread");
@@ -1590,7 +1763,7 @@ struct CrashDetect final : IComponent, PawnEventHandler, ConsoleEventHandler, Co
 	unsigned char *exec = nullptr; // amx_Exec
 
 	StringView componentName() const override { return "Script error and crash reports"; }
-	SemanticVersion componentVersion() const override { return SemanticVersion(0, 4, 0, 0); }
+	SemanticVersion componentVersion() const override { return SemanticVersion(0, 5, 0, 0); }
 	void onLoad(ICore *core) override { g_core = core; }
 
 	bool otherCrashdetect() { // it needs to be the first in amx_Exec, and prints the same errors
@@ -1606,6 +1779,8 @@ struct CrashDetect final : IComponent, PawnEventHandler, ConsoleEventHandler, Co
 		const int *whole = config.getInt("pawn2native.slow_callback_ms");
 		const float *part = config.getFloat("pawn2native.slow_callback_ms");
 		const double ms = whole ? *whole : part ? *part : 0;
+		if (const int *limit = config.getInt("pawn2native.frozen_callback_ms")) g_frozen.limit = *limit;
+		else if (const float *limit = config.getFloat("pawn2native.frozen_callback_ms")) g_frozen.limit = *limit;
 		g_reports = !wanted || *wanted;
 		g_pawn = components->queryComponent<IPawnComponent>();
 		if (!g_pawn) return;
@@ -1634,6 +1809,8 @@ struct CrashDetect final : IComponent, PawnEventHandler, ConsoleEventHandler, Co
 		if (g_reports) {
 			calibrate(run, g_places);
 			watchCrashes();
+			startWatching();
+			ticking = g_frozen.thread && g_core->getEventDispatcher().addEventHandler(this);
 		}
 		g_pawn->getEventDispatcher().addEventHandler(this, EventPriority_Highest); // before the loader, see answerQuestions()
 		active = true;
@@ -1693,6 +1870,8 @@ struct CrashDetect final : IComponent, PawnEventHandler, ConsoleEventHandler, Co
 	}
 	void onConsoleCommandListRequest(FlatHashSet<StringView> &commands) override { commands.emplace("profile"); }
 	void onTick(Microseconds, TimePoint) override {
+		g_frozen.ticks.store(g_frozen.ticks.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+		if (UNLIKELY(g_frozen.warnedAfter.load(std::memory_order_relaxed))) serverGoesOn();
 		if (UNLIKELY(g_profile.seconds)) {
 			if (!g_profile.started) {
 				if ((!g_exec && !install()) || !startProfile()) g_profile.seconds = 0;
@@ -1700,10 +1879,11 @@ struct CrashDetect final : IComponent, PawnEventHandler, ConsoleEventHandler, Co
 		}
 	}
 	void onFree(IComponent *component) override {
-		if (component == g_pawn) { stopProfile(); g_pawn = nullptr; active = false; }
+		if (component == g_pawn) { stopWatching(); stopProfile(); g_pawn = nullptr; active = false; }
 		if (component == console) console = nullptr;
 	}
 	void free() override {
+		stopWatching();
 		stopProfile();
 		if (active) g_pawn->getEventDispatcher().removeEventHandler(this);
 		if (console) console->getEventDispatcher().removeEventHandler(this);

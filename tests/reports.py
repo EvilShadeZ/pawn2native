@@ -27,7 +27,7 @@ CRASH = ("The server crashed while crash-d3 was running: invalid memory access| 
 
 def build(server, work, target):
     qawno = server / "qawno"
-    for name in ("errors-d3", "errors-d0", "crash-d3", "slow-d1", "profile-d3", "mistakes-d3", "mistakes-d1", "dropin-d3", "dropin-d0"):
+    for name in ("errors-d3", "errors-d0", "crash-d3", "slow-d1", "profile-d3", "mistakes-d3", "mistakes-d1", "dropin-d3", "dropin-d0", "frozen-d3", "frozen-d0"):
         source, level = name.split("-")
         env = dict(compare.os.environ, LD_LIBRARY_PATH=str(qawno))
         subprocess.run([str(c) for c in (qawno / ("pawncc.exe" if WINDOWS else "pawncc"), HERE / f"{source}.pwn", f"-i{qawno / 'include'}",
@@ -173,6 +173,29 @@ def slow(label, text, also=()):
     return not ok
 
 
+def frozen(name, label, text):
+    """The warnings of frozen.pwn, whose last callback never ends."""
+    joined = "|".join(report(text))
+    busy = lambda what: rf"This is taking too long, is the server frozen\? Busy for \d\.\d s, now with {what} in {name}"
+    d3 = name.endswith("d3")
+    lines = r" at frozen\.pwn:(9|7-10, exact line not known)(\|     start=\d+)?"
+    calls = r"(\|  Last native called: GetTickCount)?"
+    goes = r".*\|The server goes on, after (1\.[3-9]|[2-9]\.\d) s\|"
+    pattern = busy("OnGameModeInit") + calls + (r"\|  #0 Busy \(ms=1300, name=\"start\"\)" + lines + r"\|  #1 OnGameModeInit \(\) at frozen\.pwn:30" if d3 else "") + goes
+    pattern += busy("Outer") + rf"\|  Callback: Long in {name}" + calls
+    pattern += (r"\|  #0 Busy \(ms=1300, name=\"Bob\"\)" + lines + r"\|  #1 Long \(ms=1300\) at frozen\.pwn:11" if d3 else "") + rf"\|  Called by Outer in {name}" + goes
+    pattern += busy("Endless")
+    if d3 and label == "Pawn":
+        pattern += r"\|  #0 Stuck \(step=3\) at frozen\.pwn:(1[5-9]|2[0-3])(, exact line not known|-23, exact line not known)?(\|     count=-?\d+)?\|  #1 Endless \(\) at frozen\.pwn:25"
+    elif d3 and not WINDOWS:  # compiled functions have no names on Windows
+        pattern += r"\|  #0 Stuck at frozen\.pwn:15-23, exact line not known"
+    ok = re.match(pattern, joined) and "with Fine" not in joined and "not reached" not in text and joined.count("goes on") == 2
+    print(f"frozen server, {name}, {label}: {'ok' if ok else 'FAILED'}", flush=True)
+    if not ok:
+        print("\n".join(joined.split("|")))
+    return not ok
+
+
 def profile(label, text):
     """Whether the profile agrees with the times that the script measured itself."""
     lines = report(text)
@@ -206,6 +229,9 @@ def main():
     for name in ("dropin-d3", "dropin-d0"):
         bad += dropin(name, [(label, serve(server, work, name, "DROPIN done", loader if script else None, script, components=[component], settings={"slow_callback_ms": 50}))
                              for label, script in (("Pawn", None), ("compiled", work / "plain" / (name + EXT)))])
+    for name in ("frozen-d3", "frozen-d0"):
+        for label, script in (("Pawn", None), ("compiled", work / "plain" / (name + EXT))):
+            bad += frozen(name, label, serve(server, work, name, "now with Endless", loader if script else None, script, components=[component], settings={"frozen_callback_ms": 500}))
     for label, script in (("Pawn", None), ("compiled", work / "plain" / ("slow-d1" + EXT))):
         bad += slow(label, serve(server, work, "slow-d1", "SLOW done", loader if script else None, script, components=[component], settings={"slow_callback_ms": 20}))
         script = script and work / "plain" / ("profile-d3" + EXT)
