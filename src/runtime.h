@@ -104,12 +104,13 @@ static inline ucell fround(ucell c, ucell mode) { // 1 down, 2 up, 3 towards zer
 // Sine and such come from the same library functions the server uses, called the way its compiler calls them: on Linux it
 // takes the result straight from the processor's 80-bit register, and the inverse ones there are the float versions.
 extern "C" {
-#define LIB __attribute__((const))
 #ifdef _WIN32
-LIB double lib_sin(double) __asm__("_sin"), lib_cos(double) __asm__("_cos"), lib_tan(double) __asm__("_tan");
-LIB double lib_asin(double) __asm__("_asin"), lib_acos(double) __asm__("_acos"), lib_atan(double) __asm__("_atan");
-LIB double lib_atan2(double, double) __asm__("_atan2");
+// Through the import table: some MinGW versions have no plain "sin" in their library for ucrtbase.
+#define LIB1(name) extern double (*const lib_##name)(double) __asm__("__imp__" #name);
+LIB1(sin) LIB1(cos) LIB1(tan) LIB1(asin) LIB1(acos) LIB1(atan)
+extern double (*const lib_atan2)(double, double) __asm__("__imp__atan2");
 #else
+#define LIB __attribute__((const))
 LIB long double lib_sin(double) __asm__("sin"), lib_cos(double) __asm__("cos"), lib_tan(double) __asm__("tan");
 LIB long double lib_asin(float) __asm__("asinf"), lib_acos(float) __asm__("acosf"), lib_atan(float) __asm__("atanf");
 LIB long double lib_atan2(float, float) __asm__("atan2f");
