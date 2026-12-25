@@ -9,6 +9,7 @@ The server is copied to the work folder and only listens on 127.0.0.1.
 import difflib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -46,6 +47,25 @@ def build(server, work, target):
                 print(out, end="", flush=True)
                 if p.returncode:
                     sys.exit(f"{name}: the build failed")
+    other_versions(work, target)
+
+
+def other_versions(work, target):
+    """The version script, built for the loader before and after this one."""
+    header = (HERE.parent / "src/script_api.h").read_text()
+    number = int(re.search(r"PAWN2NATIVE_API = (\d+)", header)[1])
+    for name, other in (("old", number - 1), ("new", number + 1)):
+        copy = work / f"tool-{name}"
+        shutil.rmtree(copy, ignore_errors=True)
+        shutil.copytree(HERE.parent / "src", copy / "src")
+        shutil.copy(HERE.parent / "pawn2native.py", copy)
+        (copy / "src/script_api.h").write_text(header.replace(f"PAWN2NATIVE_API = {number}", f"PAWN2NATIVE_API = {other}"))
+        r = subprocess.run([sys.executable, "-B", str(copy / "pawn2native.py"), str(work / "version.amx"), "--target", target, "--work", str(copy / "work"),
+                            "-o", str(work / name / ("version.dll" if target == "windows" else "version.so"))],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        print(r.stdout, end="", flush=True)
+        if r.returncode:
+            sys.exit(f"{name} version: the build failed")
 
 
 def serve(server, work, name, end, loader=None, compiled=None, amx=None, age=0, folder="server", port=17794, side=None):
@@ -135,6 +155,21 @@ def changed(server, work, loader):
     return bad
 
 
+def mismatched(server, work, loader):
+    """A script for another loader version, or a library that isn't a script, is reported and the .amx runs as Pawn."""
+    bad = 0
+    for label, compiled, message in (("script too old", work / "old" / f"version{EXT}", "THIS COMPILED SCRIPT IS TOO OLD FOR YOUR LOADER:  version" + EXT),
+                                     ("loader too old", work / "new" / f"version{EXT}", "YOUR LOADER IS TOO OLD FOR THIS SCRIPT:  version" + EXT),
+                                     ("not a script", server / "components" / f"Actors{EXT}", f"Actors{EXT} isn't a script compiled by pawn2native")):
+        text = serve(server, work, "version", "version end", loader, compiled)
+        ok = message in text and "version 1\n" in text.replace("\r", "") and "compiled code active" not in text
+        bad += not ok
+        print(f"version, {label}: {'ok' if ok else 'FAILED'}", flush=True)
+        if not ok:
+            print(text[-3000:])
+    return bad
+
+
 if __name__ == "__main__":
     if len(sys.argv) < 4:
         sys.exit(__doc__)
@@ -144,4 +179,4 @@ if __name__ == "__main__":
         build(folder, out, sys.argv[4] if len(sys.argv) > 4 else "windows" if WINDOWS else "linux")
     else:
         component = Path(sys.argv[4]).resolve()
-        sys.exit(compare(folder, out, component) + changed(folder, out, component))
+        sys.exit(compare(folder, out, component) + changed(folder, out, component) + mismatched(folder, out, component))

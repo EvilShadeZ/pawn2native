@@ -92,6 +92,42 @@ static void logLine(const char *format, ...) {
 	g_core->printLn("%s", line);
 }
 
+// Nothing else in the api can be read then, its other fields may be in different places.
+static void wrongVersion(const std::string &file, int version) {
+	const char *line = "[pawn2native] ##############################################################################";
+	const char *loader = EXTENSION == ".dll" ? "pawn2native-loader.dll" : "pawn2native-loader.so";
+	logLine("%s", line);
+	logLine("%s", line);
+	logLine("[pawn2native] ##");
+	if (version > PAWN2NATIVE_API) {
+		logLine("[pawn2native] ##   YOUR LOADER IS TOO OLD FOR THIS SCRIPT:  %s", file.c_str());
+		logLine("[pawn2native] ##");
+		logLine("[pawn2native] ##   The loader uses format %d, the compiled script format %d (not the release number).", PAWN2NATIVE_API, version);
+		logLine("[pawn2native] ##");
+		logLine("[pawn2native] ##   HOW TO FIX IT:");
+		logLine("[pawn2native] ##   1. Download the new %s:", loader);
+		logLine("[pawn2native] ##      https://github.com/EvilShadeZ/pawn2native/releases");
+		logLine("[pawn2native] ##   2. Put it in the server's components folder, over the old one.");
+		logLine("[pawn2native] ##   3. Restart the server.");
+	} else {
+		logLine("[pawn2native] ##   THIS COMPILED SCRIPT IS TOO OLD FOR YOUR LOADER:  %s", file.c_str());
+		logLine("[pawn2native] ##");
+		logLine("[pawn2native] ##   The compiled script uses format %d, the loader format %d (not the release number).", version, PAWN2NATIVE_API);
+		logLine("[pawn2native] ##");
+		logLine("[pawn2native] ##   HOW TO FIX IT:");
+		logLine("[pawn2native] ##   1. Download the pawn2native release that your loader is from:");
+		logLine("[pawn2native] ##      https://github.com/EvilShadeZ/pawn2native/releases");
+		logLine("[pawn2native] ##   2. Compile the script again with it.");
+		logLine("[pawn2native] ##   3. Restart the server.");
+	}
+	logLine("[pawn2native] ##");
+	logLine("[pawn2native] ##   Until then the compiled script is NOT used. The .amx runs as normal, slower Pawn.");
+	logLine("[pawn2native] ##   If the server loads an empty script (--embed), your real script does NOT run at all.");
+	logLine("[pawn2native] ##");
+	logLine("%s", line);
+	logLine("%s", line);
+}
+
 static unsigned checksum(const void *data, size_t size) { // CRC-32, the same as Python's zlib.crc32
 	static unsigned table[256];
 	if (!table[1])
@@ -206,7 +242,8 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 			auto get = (const CompiledScriptApi *(*)())findSymbol(library, "pawn2native_script");
 			const CompiledScriptApi *api = get ? get() : nullptr;
 			if (!api || api->version != PAWN2NATIVE_API) {
-				logLine("[pawn2native] %s isn't a compiled script for this loader, rebuild it with pawn2native.py", file.c_str());
+				if (api) wrongVersion(file, api->version);
+				else logLine("[pawn2native] %s isn't a script compiled by pawn2native, ignoring it", file.c_str());
 				closeLibrary(library);
 				continue;
 			}

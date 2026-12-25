@@ -21,6 +21,8 @@ jobs:
         with: { repository: openmultiplayer/compiler, ref: "${{ env.PAWN_COMMIT }}", path: deps/pawn }
       - uses: actions/checkout@v4
         with: { repository: pawn-lang/YSI-Includes, ref: "${{ env.YSI_COMMIT }}", submodules: recursive, path: deps/ysi }
+      - name: Check the version number shared by loader and scripts
+        run: python3 tests/api_version.py
       - name: Install compilers
         timeout-minutes: 4
         run: |
