@@ -78,6 +78,7 @@ extern unsigned char HELD[]; // per entry: was on the stack of a paused script, 
 // detach: that pause is thread_detach.
 struct PointDef { ucell at; Regs (*fn)(ucell at, ucell frm, ucell stk, ucell pri, ucell alt); ucell detach; };
 extern const PointDef POINTS[];
+extern const PublicFn UNMARKED[];  // per entry: compiled, but without a redirect because a PawnPlus thread can call it
 extern const unsigned char PURE[]; // per entry: compiled, and so is everything that it calls
 extern const int POINT_COUNT;
 [[noreturn]] __attribute__((regparm(3))) void native_error(ucell result, ucell at, ucell frm); // or the native paused the script

@@ -113,8 +113,8 @@ FAST_MATHS = {
 # Functions that can reach one keep running as bytecode. One that is missing here is reported when it pauses.
 YIELDS = re.compile(r"^(task_(wait|detach|detach_bound)|wait_(ms|ticks)|thread_(attach|detach|fix|sync)|debug_symbol_call(_list)?|"
                     r"amx_(alloc|commit|fork|fork_end|free|parallel_begin|parallel_end|tailcall))$")
-# Of those, the ones that only wait or change the thread. A function that calls one runs compiled until it pauses, the rest of it as Pawn.
-WAITS = re.compile(r"^(task_(wait|detach|detach_bound)|wait_(ms|ticks)|thread_(attach|detach|sync))$")
+# Of those, the ones that only wait, change the thread or fork. A function that calls one runs compiled until it pauses, the rest of it as Pawn.
+WAITS = re.compile(r"^(task_(wait|detach|detach_bound)|wait_(ms|ticks)|thread_(attach|detach|fix|sync)|amx_(commit|fork|fork_end))$")
 
 
 # g++ -O2 is very slow on thousands of checks in a row (44 s for 7600). A function without loops that has this many goes
@@ -381,17 +381,19 @@ def stub_place(ins, funcs, size, reason, need=4, after=0):
 def on_thread(amx, funcs, tables, stubs):
     """The functions that can be called between thread_detach and thread_attach. There PawnPlus replaces the callback of the
     script, which a redirect to compiled code needs, so these keep their original code. Compiled code calls the compiled ones."""
-    called, leaves = set(), set()  # by code on a thread; can return without thread_attach
+    def uses(native):
+        return {f for f, body in funcs if any(name in ("sysreq.c", "sysreq.n") and amx.natives[args[0]][0] == native for _, name, args in body)}
+    called = uses("thread_fix")  # by code on a thread, that one is for a callback that is called there
+    leaves = set()  # can return without thread_attach
     before = None
     index = {f: {a: i for i, (a, _, _) in enumerate(body)} for f, body in funcs}
-    uses = {f for f, body in funcs if any(name in ("sysreq.c", "sysreq.n") and amx.natives[args[0]][0] == "thread_detach"
-                                          for _, name, args in body)}
-    while uses and before != (len(called), len(leaves)):
+    detaches = uses("thread_detach")
+    while (detaches or called) and before != (len(called), len(leaves)):
         before = len(called), len(leaves)
         for f in called & set(stubs):
             called.update(stubs[f][1][1::2])
         for f, body in funcs:
-            if f not in called and f not in uses and not any(name == "call" and args[0] in leaves for _, name, args in body):
+            if f not in called and f not in detaches and not any(name == "call" and args[0] in leaves for _, name, args in body):
                 continue
             todo, seen = [(0, f in called)], set()
             while todo:
@@ -402,7 +404,7 @@ def on_thread(amx, funcs, tables, stubs):
                 _, name, args = body[i]
                 if name in ("sysreq.c", "sysreq.n"):
                     native = amx.natives[args[0]][0]
-                    thread = native == "thread_detach" or thread and native != "thread_attach"
+                    thread = native == "thread_detach" or thread and native not in ("thread_attach", "thread_fix")
                 elif name == "call":
                     if thread:
                         called.add(args[0])
@@ -681,6 +683,8 @@ def main():
         mixed |= more
         grew = bool(more)
     w("extern const unsigned char PURE[] = {" + ",".join(str(int(a not in mixed)) for a in sorted(starts)) + "};")
+    w("extern const PublicFn UNMARKED[] = {" + ",".join(
+        f"f{a:x}" if a in threads and a not in reason and not moves_heap(bodies.get(a, [])) else "0" for a in sorted(starts)) + "};")
     detaches = {a + 8 for a, name, args in ins if name == "sysreq.c" and amx.natives[args[0]][0] == "thread_detach"} & set(points_of)
     # Natives go through this table on a PawnPlus thread, see on_thread in plugin.cpp.
     w(f"#ifdef PLUGIN\nNativeDef THREAD_TABLE[{len(amx.natives) if detaches else 1}];\n#endif\nextern const int THREAD_NATIVES = {len(amx.natives) if detaches else 0};")

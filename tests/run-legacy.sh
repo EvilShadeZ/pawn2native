@@ -1,5 +1,5 @@
 #!/bin/bash
-# Legacy plugins with a compiled script: pp_foreach, PawnPlus threads, return values with pp_hooks, the streamer, a crash inside
+# Legacy plugins with a compiled script: pp_foreach, PawnPlus threads and forks, return values with pp_hooks, the streamer, a crash inside
 # a native with crashdetect, and PawnPlus after the start (direct.pwn). Every script runs as Pawn and compiled on isolated
 # servers (127.0.0.1), and the output has to be the same.
 # Usage: SERVER=folder [INCLUDES=folder] [PLUGINS=folder] ./run-legacy.sh [work folder]
@@ -13,7 +13,7 @@ I="$(realpath "${INCLUDES:-$S/qawno/include}")"
 cd "$(dirname "$0")"
 O="$(realpath "${1:-$(mktemp -d)}")"; PORT=${PORT:-17800}
 DIRECT_JSON=false; [ -n "$DIRECT" ] && DIRECT_JSON=true
-SCRIPTS="foreach returns pauses threads direct streamer crash"
+SCRIPTS="foreach returns pauses threads forks direct streamer crash"
 grep -q PPHooks_HookFunctions "$I/pp_hooks.inc" && SCRIPTS="$SCRIPTS hooks function-hooks"
 
 server() { # folder, script, plugins, last line, output file, port
@@ -81,6 +81,7 @@ start returns '"PawnPlus"' returns
 start returns '"crashdetect","PawnPlus"' returns-crashdetect
 start pauses '"PawnPlus"' pauses
 start threads '"PawnPlus"' threads
+start forks '"PawnPlus"' forks
 start direct '"PawnPlus"' direct
 start streamer '"streamer"' streamer
 start streamer '"crashdetect","PawnPlus","streamer"' streamer-all

@@ -189,6 +189,8 @@ static std::vector<int> newerScript() {
 static int initHook(AMX *amx, void *program) {
 	const int *h = (const int *)program; // size, magic, flags, cod, dat, hea, stp, cip, publics, natives, libraries
 	bool empty = g_packed && !g_replaced && h[8] == h[9] && h[9] == h[10] && h[4] - h[3] < 256;
+	unsigned char current[5]; // PawnPlus and others can have a hook of their own there
+	memcpy(current, g_init, 5);
 	patchInit(false);
 	unsigned sum = empty ? 0 : checksum(program, h[0]);
 	if (empty) {
@@ -205,7 +207,7 @@ static int initHook(AMX *amx, void *program) {
 	}
 	g_checksums[amx] = sum;
 	int result = ((AmxInit)g_init)(amx, program);
-	patchInit(true);
+	memcpy(g_init, current, 5);
 	return result;
 }
 
