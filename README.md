@@ -37,7 +37,7 @@ To build the Linux loader yourself, you also need the open.mp SDK (`--sdk` or `$
 ```bash
 python3 pawn2native.py --loader path/to/server/components/pawn2native-loader.so
 ```
-`--crashdetect FILE` does the same for the optional [error reports and profiles](https://github.com/EvilShadeZ/pawn2native/wiki/Error-reports-and-profiles).
+`--crashdetect FILE` does the same for the optional [pawn2native-crashdetect](https://github.com/EvilShadeZ/pawn2native/wiki/pawn2native-crashdetect).
 
 ## Files
 
