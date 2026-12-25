@@ -4,6 +4,7 @@
   python3 reports.py build server-folder work-folder [linux|windows]    compile the scripts
   python3 reports.py server-folder work-folder loader-component crashdetect-component
 """
+import os
 import difflib
 import re
 import shutil
@@ -23,6 +24,7 @@ EXPECTED = ("Error in errors-d3: array index out of bounds|  Index 50, but the a
 EXPECTED_D0 = ("Error in errors-d0: division by zero|  Callback: Division", "Error in errors-d0: invalid memory access|  Callback: Address")
 CRASH = ("The server crashed while crash-d3 was running: invalid memory access|  Last native called: CrashNow|  Callback: OnGameModeInit|"
          "  #0 Deep (n=2, f=1.500000, text=\"direct\") at crash.pwn:15", "  Crashed in: crash-plugin.so")
+CRASH_THREAD = ("The server crashed: invalid memory access, outside the main thread|  Crashed in: libc.so.6|  Probably called by: crash-plugin.so|", " InnerCall", " OuterCall", "empty: 0")
 
 
 def build(server, work, target):
@@ -248,6 +250,14 @@ def main():
         for label, script in (("Pawn", None), ("compiled", work / "plain" / ("crash-d3" + EXT))):
             text = serve(copy, work, "crash-d3", "Crashed in", loader if script else None, script, components=[component], plugins=[plugin])
             bad += check(f"crash-d3, {label}", report(text), CRASH)
+        # A crash in libc on another thread, called by code that says nothing about how it uses the stack
+        subprocess.run(["g++", "-m32", "-shared", "-fPIC", "-nostdlib", "-ffreestanding", "-O1", "-fomit-frame-pointer", "-fno-asynchronous-unwind-tables", "-fno-exceptions",
+                        str(HERE / "crash-plugin.cpp"), "-o", str(plugin)], check=True)
+        os.environ["CRASH_THREAD"] = "1"
+        lines = report(serve(copy, work, "crash-d3", "(waits for the end)", components=[component], plugins=[plugin]))
+        del os.environ["CRASH_THREAD"]
+        empty = [l for l in lines if "+0x0 " in l]
+        bad += check("crash on another thread", lines + ["empty: " + str(len(empty))], CRASH_THREAD)
     return bad
 
 

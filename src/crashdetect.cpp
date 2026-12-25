@@ -42,6 +42,7 @@
 #include <semaphore.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <ucontext.h>
 #include <x86intrin.h>
 #include <unistd.h>
@@ -1684,7 +1685,7 @@ static void serverGoesOn() {
 
 // ---- Crashes ----
 
-static void crashed(const std::string &reason, void *address) {
+static void crashed(const std::string &reason, void *address, const std::string &caller = "") {
 	const std::string module = moduleAt(address);
 	Running *r = thisThread() == g_thread ? g_running.load() : nullptr;
 	Script *s = r ? find(r->amx) : nullptr;
@@ -1702,6 +1703,7 @@ static void crashed(const std::string &reason, void *address) {
 		if (r->outer) printOuter(*r, number);
 	}
 	logLine("  Crashed in: %s", module.empty() ? "unknown code" : fileName(module).c_str());
+	if (!caller.empty()) logLine("  Probably called by: %s", caller.c_str());
 }
 
 #ifdef _WIN32
@@ -1721,6 +1723,58 @@ static LONG WINAPI onCrash(EXCEPTION_POINTERS *e) {
 }
 static void watchCrashes() { g_before = SetUnhandledExceptionFilter(onCrash); }
 #else
+// Many parts of the server and plugins (OpenSSL for example) don't say how their functions use the stack, so backtrace() gets
+// lost there. The return addresses are still on the stack, between old values: these are the ones that follow a call.
+static bool readMemory(uintptr_t from, void *to, size_t size) { // false instead of another crash
+	iovec here = { to, size }, there = { (void *)from, size };
+	return process_vm_readv(getpid(), &here, 1, &there, 1, 0) == (ssize_t)size;
+}
+static bool followsCall(uintptr_t address) {
+	unsigned char b[7]; // the bytes before it
+	if (moduleAt((void *)address).empty() || !readMemory(address - 7, b, 7)) return false;
+	if (b[2] == 0xE8) {
+		int distance;
+		memcpy(&distance, b + 3, 4);
+		if (distance && !moduleAt((void *)(address + distance)).empty()) return true; // 0: code that asks for its own address
+	}
+	auto call = [&](int at, int mode, int size) { // call through a register or memory
+		const int rm = b[at + 1] & 7;
+		return b[at] == 0xFF && (b[at + 1] >> 3 & 7) == 2 && b[at + 1] >> 6 == mode && size == 2 + (mode == 1) + 4 * (mode == 2 || (mode == 0 && rm == 5)) + (mode != 3 && rm == 4);
+	};
+	for (int size = 2; size <= 7; size++)
+		for (int mode = 0; mode < 4; mode++) if (call(7 - size, mode, size)) return true;
+	return false;
+}
+struct NativeFrames { std::vector<void *> known, maybe; };
+static NativeFrames nativeFrames(void *address, uintptr_t top) {
+	NativeFrames frames;
+	void *stack[48];
+	const int count = backtrace(stack, 48);
+	int from = 0;
+	for (int i = 0; i < count; i++) if (stack[i] == address) from = i; // before that is only this handler
+	bool lost = false;
+	for (int i = from; i < count && !lost; i++) {
+		lost = (uintptr_t)stack[i] < 4096;
+		if (!lost) frames.known.push_back(stack[i]);
+	}
+	std::string symbol; // threads and the server itself start in one of these two
+	const std::string last = frames.known.empty() ? "" : fileName(moduleAt(frames.known.back(), nullptr, &symbol));
+	if (!lost && count < 48 && frames.known.size() > 1 && (last.rfind("libc.", 0) == 0 || symbol == "_start")) return frames;
+	for (uintptr_t at = top; at < top + 16384 && frames.maybe.size() < 24; at += 4) {
+		uintptr_t value;
+		if (!readMemory(at, &value, 4)) break; // the end of the stack
+		if (!followsCall(value)) continue;
+		const auto same = [&](void *a) { return a == (void *)value; };
+		if (std::none_of(frames.known.begin(), frames.known.end(), same) && std::none_of(frames.maybe.begin(), frames.maybe.end(), same)) frames.maybe.push_back((void *)value);
+	}
+	return frames;
+}
+static void printFrame(void *address) {
+	uintptr_t offset = 0;
+	std::string symbol, module = moduleAt(address, &offset, &symbol);
+	if (module.empty()) logLine("    0x%08x in unknown code", (unsigned)(uintptr_t)address);
+	else logLine("    %s+0x%x %s", fileName(module).c_str(), (unsigned)offset, symbol.c_str());
+}
 static const int SIGNALS[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT };
 static struct sigaction g_before[5];
 static void onCrash(int number, siginfo_t *, void *context) {
@@ -1728,16 +1782,18 @@ static void onCrash(int number, siginfo_t *, void *context) {
 	signal(SIGALRM, SIG_DFL);
 	alarm(10);
 	void *address = (void *)((ucontext_t *)context)->uc_mcontext.gregs[REG_EIP];
-	crashed(number == SIGABRT ? "it stopped itself (abort)" : number == SIGFPE ? "invalid calculation" : number == SIGILL ? "invalid instruction" : "invalid memory access", address);
-	void *stack[48];
-	const int count = backtrace(stack, 48);
-	int from = 0;
-	for (int i = 0; i < count; i++) if (stack[i] == address) from = i; // before that is only this handler
-	for (int i = from; i < count && i < from + 16; i++) {
-		uintptr_t offset = 0;
-		std::string symbol, module = moduleAt(stack[i], &offset, &symbol);
-		logLine("    %s+0x%x %s", module.empty() ? "?" : fileName(module).c_str(), (unsigned)offset, symbol.c_str());
+	const NativeFrames frames = nativeFrames(address, ((ucontext_t *)context)->uc_mcontext.gregs[REG_ESP]);
+	std::string caller; // the first plugin or component on the way there, if it crashed in a library or the server itself
+	if (!(thisThread() == g_thread && g_running.load())) {
+		auto shared = [](const std::string &file) { return file.empty() || file == "omp-server" || file.rfind("lib", 0) == 0 || file.rfind("ld-", 0) == 0 || file.rfind("linux-gate", 0) == 0; };
+		if (shared(fileName(moduleAt(address))))
+			for (const auto *list : { &frames.known, &frames.maybe })
+				for (void *frame : *list) if (caller.empty() && !shared(fileName(moduleAt(frame)))) caller = fileName(moduleAt(frame));
 	}
+	crashed(number == SIGABRT ? "it stopped itself (abort)" : number == SIGFPE ? "invalid calculation" : number == SIGILL ? "invalid instruction" : "invalid memory access", address, caller);
+	for (size_t i = 0; i < frames.known.size() && i < 16; i++) printFrame(frames.known[i]);
+	if (!frames.maybe.empty()) logLine("  Not clear from there. These calls are on the stack, some can be old:");
+	for (void *frame : frames.maybe) printFrame(frame);
 	alarm(0);
 	for (int i = 0; i < 5; i++) sigaction(SIGNALS[i], &g_before[i], nullptr); // the crash happens again, now without us
 }
