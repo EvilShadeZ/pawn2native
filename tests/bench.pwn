@@ -50,6 +50,18 @@ Distances()
 			if (x * x + y * y + z * z < 400.0) gSink++;
 		}
 }
+// The same checks with the real distance, which needs a square root each time.
+RealDistances()
+{
+	for (new p; p < PLAYERS; p++)
+		for (new i; i < POINTS; i++)
+		{
+			new Float:x = gPlayer[p][0] - gPoint[i][0], Float:y = gPlayer[p][1] - gPoint[i][1], Float:z = gPlayer[p][2] - gPoint[i][2];
+			if (floatsqroot(x * x + y * y + z * z) < 20.0) gSink++;
+		}
+}
+// The prices of 1,000 items with 15% off, rounded to whole dollars.
+Prices() for (new i; i < 1000; i++) gSink += floatround(float(100 + i * 7) * 0.85);
 // Goes through a 60 letter sentence, makes it upper case and removes the spaces.
 Text()
 {
@@ -91,6 +103,8 @@ public OnGameModeInit()
 	RUN(Calls)
 	RUN(Sort)
 	RUN(Distances)
+	RUN(RealDistances)
+	RUN(Prices)
 	RUN(Text)
 	RUN(Natives)
 	RUN(Formatting)
