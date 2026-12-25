@@ -40,15 +40,46 @@ def build(server, work, target):
         if name not in ("empty", "changed"):
             ext = ".dll" if target == "windows" else ".so"
             # Both at the same time, they must not get in each other's way.
+            labels = {"plain": [], "embed": ["--embed"], **({"slow": ["--slow-maths"]} if name == "maths" else {})}
             running = [subprocess.Popen([*PAWN2NATIVE, str(work / f"{name}.amx"), "--target", target,
-                                         "-o", str(work / label / (name + ext))] + ["--embed"] * (label == "embed") + ["--fast-maths"] * (name == "maths"),
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for label in ("plain", "embed")]
+                                         "-o", str(work / label / (name + ext))] + options,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for label, options in labels.items()]
             for p in running:
                 out = p.communicate()[0]
                 print(out, end="", flush=True)
                 if p.returncode:
                     sys.exit(f"{name}: the build failed")
+    maths_calls(work)
     other_versions(work, target)
+
+
+def maths_calls(work):
+    """With --slow-maths every maths native has to be called, as often as in the Pawn code. Otherwise none, except clamp for its error."""
+    sys.path.insert(0, str(HERE.parent / "src"))
+    from amx2cpp import FAST_MATHS, FLOAT_INLINE, Amx, decode
+    amx = Amx(str(work / "maths.amx"))
+    natives = [n[0] for n in amx.natives]
+    every = {*FAST_MATHS, *FLOAT_INLINE}
+    if every - set(natives):
+        sys.exit(f"tests/maths.pwn doesn't use {every - set(natives)}")
+    pawn = {n: 0 for n in every}
+    for _, name, args in decode(amx.code):
+        if name in ("sysreq.c", "sysreq.n") and natives[args[0]] in every:
+            pawn[natives[args[0]]] += 1
+    basic, none = set(FLOAT_INLINE), set()
+    for options, called in (([], none), (["--slow-maths"], every), (["--fast-maths"], none), (["--no-inline-floats"], every),
+                            (["--no-inline-floats", "--fast-maths"], basic)):
+        code = work / "calls.cpp"
+        subprocess.run([sys.executable, "-B", str(HERE.parent / "src/amx2cpp.py"), str(work / "maths.amx"), str(code), "--plugin", *options],
+                       check=True, stdout=subprocess.DEVNULL)
+        text = "".join(f.read_text() for f in work.glob("calls*.cpp"))
+        for f in work.glob("calls*"):
+            f.unlink()
+        for n in every:
+            found = len(re.findall(rf"pri=sysreq\({natives.index(n)},", text))
+            if found != (pawn[n] if n in called or n == "clamp" else 0):
+                sys.exit(f"maths {options}: {found} calls of {n}, Pawn has {pawn[n]}")
+        print(f"maths {' '.join(options) or 'by default'}: calls {len(called)} of {len(every)} maths natives", flush=True)
 
 
 def other_versions(work, target):
@@ -134,7 +165,9 @@ def compare(server, work, loader):
         expected = own_lines(serve(server, work, name, end), start, end)
         if not expected or not expected[-1].startswith(end):
             sys.exit(f"{name}: the Pawn version did not finish")
-        for label, script in (("plain", name), ("embed", "empty")):
+        for label, script in (("plain", name), ("embed", "empty"), ("slow", name)):
+            if label == "slow" and name != "maths":
+                continue
             if (name, label) == ("changes", "embed"):
                 continue  # looks for Pawn code that --embed leaves out
             text = serve(server, work, script, end, loader, work / label / (name + EXT))

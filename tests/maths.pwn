@@ -1,4 +1,4 @@
-// The natives that --fast-maths builds in. Every result goes into a checksum per native, and odd values are also printed.
+// The natives that are built in without --slow-maths. Every result goes into a checksum per native, and odd values are also printed.
 #include <open.mp>
 #pragma warning disable 213, 214, 239
 
@@ -10,7 +10,8 @@ new const Odd[] = {
 	0x7F800000, 0xFF800000, 0x7FC00000, 0xFFC00000, 0x7FC12345, 0x7F800001, 0xFF812345 // infinity and "not a number"
 };
 new const Names[][] = { "floatsqroot", "floatabs", "round", "floor", "ceil", "tozero", "method 7", "sin", "sin degrees", "sin grades",
-	"cos", "cos degrees", "cos grades", "tan", "tan degrees", "tan grades", "asin", "acos", "atan", "atan2", "min", "max", "clamp" };
+	"cos", "cos degrees", "cos grades", "tan", "tan degrees", "tan grades", "asin", "acos", "atan", "atan2", "min", "max", "clamp",
+	"add", "subtract", "multiply", "divide", "float", "compare" };
 new Sums[sizeof Names];
 
 Calculate(which, a, b, c)
@@ -41,6 +42,12 @@ Calculate(which, a, b, c)
 		case 20: return min(a, b);
 		case 21: return max(a, b);
 		case 22: return b <= c ? clamp(a, b, c) : 0;
+		case 23: return _:(f + Float:b);
+		case 24: return _:(f - Float:b);
+		case 25: return _:(f * Float:b);
+		case 26: return _:(f / Float:b);
+		case 27: return _:float(a);
+		case 28: return floatcmp(f, Float:b);
 	}
 	return 0;
 }
