@@ -31,11 +31,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SRC = HERE / "src"
-LIBS = next((p for p in map(Path, ("/usr/lib/i386-linux-gnu", "/usr/lib32")) if (p / "libstdc++.so.6").exists()),
-            Path("/usr/lib/i386-linux-gnu"))  # Debian/Ubuntu, Arch
+PACKED = os.environ.get("PAWN2NATIVE_PACKED")  # the single-file version, made by release/build.py: how it was started
+LIBS = next((p for p in (HERE.parent / "lib32", *map(Path, ("/usr/lib/i386-linux-gnu", "/usr/lib32"))) if (p / "libstdc++.so.6").exists()),
+            Path("/usr/lib/i386-linux-gnu"))  # single-file version, Debian/Ubuntu, Arch
 FLAGS = "-m32 -O2 -fno-strict-aliasing -fno-stack-protector -msse2 -mfpmath=sse -mstackrealign -DPLUGIN".split()
 LINUX_FLAGS = FLAGS + ["-fPIC", "-fvisibility=hidden"]
 FREESTANDING = "-ffreestanding -fno-exceptions -fno-rtti".split()
+DOC = __doc__.replace("python3 pawn2native.py", PACKED).split("\nNeeds g++.")[0] if PACKED else __doc__
 
 
 def run(*cmd):
@@ -47,7 +49,9 @@ def run(*cmd):
 
 def main():
     near = HERE.parent / "SampSharp"  # its checkout has both, if there is one next to this folder
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(description=DOC, formatter_class=argparse.RawDescriptionHelpFormatter)
+    if PACKED:
+        p.prog = Path(PACKED).name
     p.add_argument("amx", type=Path, nargs="?")
     p.add_argument("--loader", type=Path, metavar="FILE", help="build the loader component")
     p.add_argument("--test-stubs", type=Path, help="also build the stub component tests/run-gamemode.sh uses")
@@ -71,6 +75,12 @@ def main():
     elif a.loader or a.test_stubs:
         sys.exit("The Windows loader is built with Visual Studio, see .github/workflows/build.yml. "
                  "Ready-made ones: https://github.com/EvilShadeZ/pawn2native/releases")
+    if PACKED and a.loader:  # there is a ready-made one inside
+        need(HERE / "pawn2native-loader.so", "loader in this file")
+        out = a.loader.resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        replace(Path(shutil.copyfile(HERE / "pawn2native-loader.so", out.with_name(out.name + ".new"))), out)
+        a.loader = None
     for source, target in ((SRC / "loader.cpp", a.loader), (HERE / "tests/teststubs.cpp", a.test_stubs)):
         if target:
             component(source, target, tmp / "components", Path(a.sdk), Path(a.amx_headers))
@@ -161,7 +171,7 @@ def script(a, tmp):
 
     # Translate and compile, unless nothing changed since last time.
     parts = [SRC / f for f in ("amx2cpp.py", "runtime.h")]
-    key = hashlib.sha256(b"".join(f.read_bytes() for f in [a.amx] + parts) + repr((gxx, flags, a.no_inline_floats, a.fast_maths)).encode())
+    key = hashlib.sha256(b"".join(f.read_bytes() for f in [a.amx] + parts) + repr((gxx, flags, a.no_inline_floats, a.fast_maths, PACKED and str(HERE))).encode())
     keyfile = work / "key"
     if not keyfile.exists() or keyfile.read_text() != key.hexdigest():
         for f in [*work.glob("gen*"), keyfile]:

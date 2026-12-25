@@ -42,6 +42,14 @@ With `--embed`, the script is packed into the `.so` as well. The server can then
 - Only to build the Linux loader yourself: the open.mp SDK (`--sdk` or `$SDK`) and a folder with `amx/amx.h` (`--amx-headers` or `$AMXH`).
   A SampSharp checkout next to this folder is found by itself.
 
+### Single file for Linux
+
+`python3 release/build.py out/pawn2native --loader-file pawn2native-loader.so` packs all of this into one program, also Python and
+g++. Whoever downloads it needs nothing else, and it works the same way: `./pawn2native path/to/server/gamemodes/gamemode.amx`.
+`./pawn2native --loader path/to/server/components/pawn2native-loader.so` writes the loader. The first run unpacks it to
+`~/.cache/pawn2native` (about 80 MB, can be deleted at any time). It makes `.so` files only. Building it needs Ubuntu, `gcc`
+and `zlib1g-dev`. The licences and links to the source code of the packed programs are in `licences` in the unpacked folder.
+
 ## Speed
 
 Time for one round of each test in [`tests/bench.pwn`](tests/bench.pwn). **Lower is faster.**
@@ -137,6 +145,7 @@ how much of it that is. Each number is the middle one of five server starts on t
 | `pawn2native.py` | the command |
 | `src/amx2cpp.py`, `src/runtime.h` | bytecode to C++ |
 | `src/hollow.py` | copy of a script with its compiled code wiped (used by `--embed`) |
+| `release/build.py`, `release/launcher.c` | the single-file version |
 | `src/loader.cpp` | the component that loads the scripts folder |
 | `src/plugin.cpp`, `src/script_api.h` | the part inside each compiled script that connects it |
 | `tests/compare.sh`, `tests/compare-server.sh` | small scripts, compiled against interpreted |
