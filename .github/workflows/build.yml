@@ -12,7 +12,7 @@ env:
 jobs:
   linux:
     runs-on: ubuntu-22.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -24,11 +24,13 @@ jobs:
       - name: Check the version number shared by loader and scripts
         run: python3 tests/api_version.py
       - name: Install compilers
-        timeout-minutes: 4
         run: |
           sudo dpkg --add-architecture i386
           sudo apt-get update -q -o Acquire::Retries=3 -o Acquire::http::Timeout=20
-          sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -qy -o Acquire::Retries=3 -o Acquire::http::Timeout=20 --no-install-recommends g++-mingw-w64-i686 libc6:i386 libstdc++6:i386 libatomic1:i386
+          # GitHub's package server is very slow at times: try again on a new connection, which goes on where the last one stopped.
+          packages() { sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a "$@" -qy -o Acquire::Retries=3 -o Acquire::http::Timeout=20 --no-install-recommends g++-mingw-w64-i686 libc6:i386 libstdc++6:i386 libatomic1:i386; }
+          for try in 1 2 3; do packages timeout 240 apt-get install --download-only && break; done
+          packages apt-get install
       - name: Download the server
         run: |
           gh release download $SERVER_VERSION --repo openmultiplayer/open.mp --pattern open.mp-linux-x86.tar.gz --dir deps
@@ -37,19 +39,26 @@ jobs:
       - name: Build the loader
         run: |
           python3 pawn2native.py --loader out/pawn2native-loader.so --sdk deps/sdk --amx-headers deps/pawn/source
-          strip -s out/pawn2native-loader.so
+          python3 pawn2native.py --crashdetect out/pawn2native-crashdetect.so --sdk deps/sdk --amx-headers deps/pawn/source
+          strip -s out/pawn2native-loader.so out/pawn2native-crashdetect.so
       - name: Compile the test scripts for Linux and Windows
         run: |
           python3 tests/compare.py build deps/Server out/linux linux
           python3 tests/compare.py build deps/Server out/windows windows
           python3 tests/ysi_tests/run.py build deps/Server out/linux/ysi deps/ysi linux
           python3 tests/ysi_tests/run.py build deps/Server out/windows/ysi deps/ysi windows
+          python3 tests/reports.py build deps/Server out/linux linux
+          python3 tests/reports.py build deps/Server out/windows windows
       - name: Test
         run: python3 tests/compare.py run deps/Server out/linux out/pawn2native-loader.so
+      - name: Error and crash reports
+        run: python3 tests/reports.py deps/Server out/linux out/pawn2native-loader.so out/pawn2native-crashdetect.so
       - name: YSI tests
         run: python3 tests/ysi_tests/run.py run deps/Server out/linux/ysi out/pawn2native-loader.so
       - uses: actions/upload-artifact@v4
         with: { name: loader-linux, path: out/pawn2native-loader.so }
+      - uses: actions/upload-artifact@v4
+        with: { name: crashdetect-linux, path: out/pawn2native-crashdetect.so }
       - uses: actions/upload-artifact@v4
         with: { name: windows-tests, path: out/windows }
   windows:
@@ -72,6 +81,11 @@ jobs:
             /Ideps\pawn\source /Ideps\sdk\include /Ideps\sdk\lib\glm /Ideps\sdk\lib\robin-hood-hashing\src\include ^
             /Ideps\sdk\lib\span-lite\include /Ideps\sdk\lib\string-view-lite\include ^
             src\loader.cpp /Foout\ /Fe:out\pawn2native-loader.dll
+          cl /nologo /LD /MT /O2 /EHsc /std:c++17 /W0 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DHAVE_STDINT_H ^
+            /Dnssv_CONFIG_SELECT_STRING_VIEW=nssv_STRING_VIEW_NONSTD /Dspan_CONFIG_SELECT_SPAN=span_SPAN_NONSTD ^
+            /Ideps\pawn\source /Ideps\sdk\include /Ideps\sdk\lib\glm /Ideps\sdk\lib\robin-hood-hashing\src\include ^
+            /Ideps\sdk\lib\span-lite\include /Ideps\sdk\lib\string-view-lite\include ^
+            src\crashdetect.cpp /Foout\ /Fe:out\pawn2native-crashdetect.dll
       - name: Download the server
         shell: bash
         run: |
@@ -82,14 +96,19 @@ jobs:
         with: { name: windows-tests, path: out/windows }
       - name: Test
         run: python tests/compare.py run deps/Server out/windows out/pawn2native-loader.dll
+      - name: Error and crash reports
+        run: python tests/reports.py deps/Server out/windows out/pawn2native-loader.dll out/pawn2native-crashdetect.dll
       - name: YSI tests
         run: python tests/ysi_tests/run.py run deps/Server out/windows/ysi out/pawn2native-loader.dll
       - uses: actions/upload-artifact@v4
         with: { name: loader-windows, path: out/pawn2native-loader.dll }
+      - uses: actions/upload-artifact@v4
+        if: success() || failure() # to look at it when its tests fail
+        with: { name: crashdetect-windows, path: out/pawn2native-crashdetect.dll }
   single-file:
     needs: [linux, windows]
     runs-on: ubuntu-26.04 # its g++ and Python go into the Linux file
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       WINLIBS: https://github.com/brechtsanders/winlibs_mingw/releases/download/15.2.0posix-14.0.0-msvcrt-r7/winlibs-i686-posix-dwarf-gcc-15.2.0-mingw-w64msvcrt-14.0.0-r7.7z
       WINLIBS_SHA256: 3b772c700436a2235ac1640ff44f61996d28f418f67a209a8b04be3301d74f23
@@ -105,7 +124,10 @@ jobs:
         run: |
           sudo dpkg --add-architecture i386
           sudo apt-get update -q -o Acquire::Retries=3 -o Acquire::http::Timeout=20
-          sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -qy -o Acquire::Retries=3 -o Acquire::http::Timeout=20 --no-install-recommends g++ zlib1g-dev g++-mingw-w64-i686 libstdc++6:i386 7zip
+          # GitHub's package server is very slow at times: try again on a new connection, which goes on where the last one stopped.
+          packages() { sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a "$@" -qy -o Acquire::Retries=3 -o Acquire::http::Timeout=20 --no-install-recommends g++ zlib1g-dev g++-mingw-w64-i686 libstdc++6:i386 7zip; }
+          for try in 1 2 3; do packages timeout 240 apt-get install --download-only && break; done
+          packages apt-get install
       - name: Download g++ and Python for Windows
         run: |
           curl -sfL --retry 3 -o deps/winlibs.7z "$WINLIBS"

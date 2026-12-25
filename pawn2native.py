@@ -57,6 +57,7 @@ def main():
         p.prog = Path(PACKED).name
     p.add_argument("amx", type=Path, nargs="?")
     p.add_argument("--loader", type=Path, metavar="FILE", help="build the loader component")
+    p.add_argument("--crashdetect", type=Path, metavar="FILE", help="build the optional component that reports script errors and crashes")
     p.add_argument("--test-stubs", type=Path, help="also build the stub component tests/run-gamemode.sh uses")
     p.add_argument("--target", choices=("linux", "windows"), default="windows" if os.name == "nt" else "linux")
     p.add_argument("-o", "--output", type=Path)
@@ -73,7 +74,7 @@ def main():
     a = p.parse_args()
     if a.slow_maths and a.fast_maths:
         p.error("--slow-maths and --fast-maths are opposites")
-    if not (a.amx or a.loader or a.test_stubs):
+    if not (a.amx or a.loader or a.crashdetect or a.test_stubs):
         p.error("give a script, or --loader")
     tmp = Path(tempfile.gettempdir()) / f"pawn2native-{getattr(os, 'getuid', int)()}"
     ready = HERE / f"pawn2native-loader{'.dll' if a.target == 'windows' else '.so'}"
@@ -85,10 +86,10 @@ def main():
         a.loader = None
     if a.target == "linux":
         need(LIBS / "libstdc++.so.6", "32-bit libstdc++")
-    elif a.loader or a.test_stubs:
+    elif a.loader or a.crashdetect or a.test_stubs:
         sys.exit("The Windows loader is built with Visual Studio, see .github/workflows/build.yml. "
                  "Ready-made ones: https://github.com/EvilShadeZ/pawn2native/releases")
-    for source, target in ((SRC / "loader.cpp", a.loader), (HERE / "tests/teststubs.cpp", a.test_stubs)):
+    for source, target in ((SRC / "loader.cpp", a.loader), (SRC / "crashdetect.cpp", a.crashdetect), (HERE / "tests/teststubs.cpp", a.test_stubs)):
         if target:
             component(source, target, tmp / "components", Path(a.sdk), Path(a.amx_headers))
     if a.amx:

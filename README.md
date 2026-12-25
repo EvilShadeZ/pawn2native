@@ -19,8 +19,14 @@ It needs no changes to the script. Experimental.
    ```
 4. Start the server and look for `compiled code active` in the [log](https://github.com/EvilShadeZ/pawn2native/wiki/Log-messages).
 
-More: [build options](https://github.com/EvilShadeZ/pawn2native/wiki/Build-options), [benchmarks](https://github.com/EvilShadeZ/pawn2native/wiki/Benchmarks), [plugins and libraries](https://github.com/EvilShadeZ/pawn2native/wiki/Plugins-and-libraries),
+More: [build options](https://github.com/EvilShadeZ/pawn2native/wiki/Build-options), [plugins and libraries](https://github.com/EvilShadeZ/pawn2native/wiki/Plugins-and-libraries),
 [what stays in Pawn](https://github.com/EvilShadeZ/pawn2native/wiki/What-stays-in-Pawn), [updating](https://github.com/EvilShadeZ/pawn2native/wiki/Updating), [how it works](https://github.com/EvilShadeZ/pawn2native/wiki/How-it-works).
+
+## Benchmarks
+
+Work done in Pawn, such as loops, arrays and maths, gets much faster. Time spent inside natives, plugins or the database stays the same.
+
+**[See the benchmarks](https://github.com/EvilShadeZ/pawn2native/wiki/Benchmarks)**, with how they were measured and the scripts used.
 
 ## Working on pawn2native
 
@@ -31,6 +37,7 @@ To build the Linux loader yourself, you also need the open.mp SDK (`--sdk` or `$
 ```bash
 python3 pawn2native.py --loader path/to/server/components/pawn2native-loader.so
 ```
+`--crashdetect FILE` does the same for the optional [error reports and profiles](https://github.com/EvilShadeZ/pawn2native/wiki/Error-reports-and-profiles).
 
 ## Files
 
@@ -41,9 +48,11 @@ python3 pawn2native.py --loader path/to/server/components/pawn2native-loader.so
 | `src/hollow.py` | copy of a script with its compiled code wiped (used by `--embed`) |
 | `release/` | makes the single-file versions, `build.py` there says how |
 | `src/loader.cpp` | the component that loads the scripts folder |
+| `src/crashdetect.cpp` | the optional component for error and crash reports, slow callbacks and profiles |
 | `src/plugin.cpp`, `src/script_api.h` | the part inside each compiled script that connects it |
 | `tests/compare.sh`, `tests/compare-server.sh` | small scripts, compiled against interpreted |
 | `tests/compare.py` | the same on Linux and Windows, run by GitHub for every change |
+| `tests/reports.py`, `tests/mistakes.pwn` | what that component reports, for Pawn and compiled scripts |
 | `tests/api_version.py` | fails when the part shared by loader and scripts changes without a new version number |
 | `tests/ysi_tests/` | YSI 5 scripts that check every answer, `run.py` there runs them as Pawn and compiled |
 | `tests/run-legacy.sh` | legacy plugins: pp_foreach, pp_hooks, streamer, and a crash with crashdetect. Linux only |
