@@ -53,7 +53,8 @@ Time for one round of each test in [`tests/bench.pwn`](tests/bench.pwn). **Lower
 | Calls | 94 µs | 171 µs | **27 µs** | **27 µs** |
 | Natives | 37 µs | 101 µs | **21 µs** | **20 µs** |
 | Formatting | 18 µs | 22 µs | **16 µs** | **16 µs** |
-| Callbacks | 58 µs | 147 µs | **63 µs** | **117 µs** |
+| SmallCallbacks | 230 µs | 555 µs | **100 µs** | **150 µs** |
+| Callbacks | 60 µs | 150 µs | **65 µs** | **119 µs** |
 
 The crashdetect plugin slows Pawn down. Compiled code runs at the same speed with it, except for callbacks.
 
@@ -68,7 +69,9 @@ What one round does:
 - **Calls:** 8,361 calls of a tiny script function (recursive `fib(18)`).
 - **Natives:** 2,000 calls of `IsPlayerConnected` and `GetPlayerState`.
 - **Formatting:** 100 calls of `format` with a string, a number and a float.
-- **Callbacks:** 1,000 calls of an empty callback through `CallLocalFunction`.
+- **SmallCallbacks:** 1,000 calls through `CallLocalFunction` of a callback with a loop over 10 array cells.
+- **Callbacks:** the same with an empty callback, so there is nothing to speed up. This is only the cost of the server
+  starting a callback, which still goes through the AMX machine.
 
 These are small loops on a Ryzen 7 5800X (Linux, `-O1`), not a real gamemode: work done in Pawn gets much faster, while
 time spent inside natives, plugins or the database stays the same.
