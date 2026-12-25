@@ -7,6 +7,7 @@
 #include <sdk.hpp>
 #include <Server/Components/Pawn/pawn.hpp>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdarg>
@@ -30,6 +31,7 @@
 #include <execinfo.h>
 #include <sys/mman.h>
 #include <ucontext.h>
+#include <x86intrin.h>
 #include <unistd.h>
 #define NOINLINE __attribute__((noinline))
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
@@ -639,6 +641,65 @@ static int execHook(AMX *amx, cell *result, int index) {
 	return error;
 }
 
+// ---- Slow callbacks ----
+
+// Only with "slow_callback_ms" in config.json. Measured with the processor's own counter, which is quicker to read than a clock.
+typedef std::chrono::steady_clock Clock;
+static struct { AMX *amx; int index; unsigned long long ticks; } g_slowest; // of the callbacks started inside the one that is running
+static unsigned long long g_limit, g_firstTicks; // 0: off
+static Clock::time_point g_firstTime;
+static bool g_reports, g_timing;
+static double g_ms;
+
+static double milliseconds(unsigned long long ticks) { // the counter's speed is known better the longer the server runs
+	const double passed = std::chrono::duration<double, std::milli>(Clock::now() - g_firstTime).count();
+	return ticks * passed / (double)(__rdtsc() - g_firstTicks);
+}
+static void startClock(double ms) {
+	g_ms = ms;
+	g_firstTime = Clock::now();
+	g_firstTicks = __rdtsc();
+	while (Clock::now() - g_firstTime < std::chrono::milliseconds(5)) {}
+	g_limit = (unsigned long long)(ms * (double)(__rdtsc() - g_firstTicks) / std::chrono::duration<double, std::milli>(Clock::now() - g_firstTime).count());
+	if (!g_limit) g_limit = 1;
+}
+
+NOINLINE static void slow(AMX *amx, int index, unsigned long long ticks) {
+	struct History { Clock::time_point printed; int count; double worst; };
+	static std::map<std::string, History> before;
+	Script *s = find(amx);
+	const double ms = milliseconds(ticks);
+	if (!s || ms < g_ms) return;
+	const std::string name = callback(amx, index) + " in " + nameOf(*s);
+	const auto now = Clock::now();
+	auto known = before.find(name);
+	if (known != before.end() && now - known->second.printed < std::chrono::seconds(10)) { // don't fill the log
+		known->second.count++;
+		known->second.worst = std::max(known->second.worst, ms);
+		return;
+	}
+	logLine("Slow callback: %s took %.1f ms", name.c_str(), ms);
+	Script *inner = g_slowest.ticks * 2 >= ticks ? find(g_slowest.amx) : nullptr;
+	if (inner) logLine("  %.1f ms of that in %s in %s", milliseconds(g_slowest.ticks), callback(g_slowest.amx, g_slowest.index).c_str(), nameOf(*inner).c_str());
+	if (known != before.end() && known->second.count)
+		logLine("  It was slow %d more times since the last warning, at most %.1f ms", known->second.count, known->second.worst);
+	before[name] = { now, 0, 0 };
+}
+
+static int timedHook(AMX *amx, cell *result, int index) {
+	if (UNLIKELY(thisThread() != g_thread || (amx->flags & AMX_FLAG_BROWSE))) return g_exec(amx, result, index);
+	const bool outermost = !g_timing;
+	if (outermost) { g_timing = true; g_slowest.ticks = 0; }
+	const unsigned long long start = __rdtsc();
+	const int error = g_reports ? execHook(amx, result, index) : g_exec(amx, result, index);
+	const unsigned long long ticks = __rdtsc() - start;
+	if (outermost) {
+		g_timing = false;
+		if (UNLIKELY(ticks >= g_limit)) slow(amx, index, ticks);
+	} else if (ticks > g_slowest.ticks && index != AMX_EXEC_CONT) g_slowest = { amx, index, ticks }; // that one is no callback, see interpret() in plugin.cpp
+	return error;
+}
+
 // ---- Setting up ----
 
 static bool makeWritable(void *address) {
@@ -651,8 +712,20 @@ static bool makeWritable(void *address) {
 }
 // Sends every call of the function to the hook. Returns the way to call the original, or null if its start looks unfamiliar.
 static void *hook(unsigned char *function, void *to) {
-	static unsigned char *memory;
+	unsigned char *memory;
 	size_t length = 0;
+	auto jump = [](unsigned char *from, void *target) {
+		const int distance = (int)((unsigned char *)target - (from + 5));
+		from[0] = 0xE9;
+		memcpy(from + 1, &distance, 4);
+	};
+	if (function[0] == 0xE9) { // a plugin was here before
+		int distance;
+		memcpy(&distance, function + 1, 4);
+		if (!makeWritable(function)) return nullptr;
+		jump(function, to);
+		return function + 5 + distance;
+	}
 	while (length < 5) {
 		const unsigned char *c = function + length;
 		if (c[0] >= 0x50 && c[0] <= 0x57) length += 1;                                      // push register
@@ -669,11 +742,6 @@ static void *hook(unsigned char *function, void *to) {
 	if (memory == MAP_FAILED) return nullptr;
 #endif
 	if (!makeWritable(function)) return nullptr;
-	auto jump = [](unsigned char *from, void *target) {
-		const int distance = (int)((unsigned char *)target - (from + 5));
-		from[0] = 0xE9;
-		memcpy(from + 1, &distance, 4);
-	};
 	memcpy(memory, function, length);
 	jump(memory + length, function + length);
 	jump(function, to);
@@ -798,9 +866,10 @@ static void watchCrashes() {
 struct CrashDetect final : IComponent, PawnEventHandler {
 	PROVIDE_UID(0x5B1D9E64C2A7F083);
 	bool active = false;
+	unsigned char *exec = nullptr; // amx_Exec
 
 	StringView componentName() const override { return "Script error and crash reports"; }
-	SemanticVersion componentVersion() const override { return SemanticVersion(0, 1, 0, 0); }
+	SemanticVersion componentVersion() const override { return SemanticVersion(0, 2, 0, 0); }
 	void onLoad(ICore *core) override { g_core = core; }
 
 	bool otherCrashdetect() { // it needs to be the first in amx_Exec, and prints the same errors
@@ -811,12 +880,22 @@ struct CrashDetect final : IComponent, PawnEventHandler {
 		return false;
 	}
 	void onInit(IComponentList *components) override {
-		const bool *wanted = g_core->getConfig().getBool("pawn2native.crash_reports");
-		if (wanted && !*wanted) return;
+		IConfig &config = g_core->getConfig();
+		const bool *wanted = config.getBool("pawn2native.crash_reports");
+		const int *whole = config.getInt("pawn2native.slow_callback_ms");
+		const float *part = config.getFloat("pawn2native.slow_callback_ms");
+		const double ms = whole ? *whole : part ? *part : 0;
+		g_reports = !wanted || *wanted;
+		if (!g_reports && !(ms > 0)) return;
 		g_pawn = components->queryComponent<IPawnComponent>();
 		if (!g_pawn) return;
-		if (otherCrashdetect()) return logLine("The crashdetect plugin is installed too, so it does the reports. Remove it from legacy_plugins in config.json to use this one");
-		unsigned char *exec = (unsigned char *)g_pawn->getAmxFunctions()[7]; // amx_Exec
+		const bool other = otherCrashdetect();
+		if (other && g_reports) {
+			logLine("The crashdetect plugin is installed too, so it does the reports. Remove it from legacy_plugins in config.json to use this one");
+			g_reports = false;
+			if (!(ms > 0)) return;
+		}
+		exec = (unsigned char *)g_pawn->getAmxFunctions()[7]; // amx_Exec
 		AMX amx;
 		memset(&amx, 0, sizeof amx);
 		amx.flags = AMX_FLAG_BROWSE;
@@ -824,15 +903,25 @@ struct CrashDetect final : IComponent, PawnEventHandler {
 		((ExecFn)exec)(&amx, &table, 0); // answers with its opcode table, if it has one
 		for (int i = 0; i < OPCODES; i++) g_opcodes[i] = table ? ((ucell *)table)[i] : i;
 		g_thread = thisThread();
-		// Before the plugins load, so that the ones that hook it as well end up in front of this one.
-		g_exec = (ExecFn)hook(exec, (void *)execHook);
-		if (!g_exec) return logLine("Can't work with this server version");
-		calibrate();
-		watchCrashes();
+		if (ms > 0) startClock(ms);
+		// Before the plugins load, so that the ones that hook it as well end up in front of this one. The crashdetect plugin
+		// doesn't work like that, so with it this waits for the first script.
+		if (!other && !install()) return;
+		if (g_reports) {
+			calibrate();
+			watchCrashes();
+		}
 		g_pawn->getEventDispatcher().addEventHandler(this);
 		active = true;
 	}
+	bool install() {
+		g_exec = (ExecFn)hook(exec, g_limit ? (void *)timedHook : (void *)execHook);
+		if (!g_exec) logLine("Can't work with this server version");
+		return g_exec;
+	}
 	void onAmxLoad(IPawnScript &script) override {
+		static bool tried;
+		if (!g_exec && !tried) { tried = true; install(); }
 		Script *s = new Script;
 		s->amx = script.GetAMX();
 		readCode(*s, s->amx->base + header(s->amx)->cod, g_opcodes);

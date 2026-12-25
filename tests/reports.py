@@ -5,6 +5,7 @@
   python3 reports.py server-folder work-folder loader-component crashdetect-component
 """
 import difflib
+import re
 import shutil
 import subprocess
 import sys
@@ -26,7 +27,7 @@ CRASH = ("The server crashed while crash-d3 was running: invalid memory access| 
 
 def build(server, work, target):
     qawno = server / "qawno"
-    for name in ("errors-d3", "errors-d0", "crash-d3"):
+    for name in ("errors-d3", "errors-d0", "crash-d3", "slow-d0"):
         source, level = name.split("-")
         env = dict(compare.os.environ, LD_LIBRARY_PATH=str(qawno))
         subprocess.run([str(c) for c in (qawno / ("pawncc.exe" if WINDOWS else "pawncc"), HERE / f"{source}.pwn", f"-i{qawno / 'include'}",
@@ -50,6 +51,19 @@ def check(label, lines, expected, same=None):
     return bool(missing or differ)
 
 
+def slow(label, text, also=()):
+    lines = report(text)
+    names = [re.match(r"Slow callback: (\w+) in slow-d0 took (\d+\.\d) ms$", l) for l in lines if l.startswith("Slow callback")]
+    first = {m[1]: float(m[2]) for m in names[::-1] if m}
+    ok = all(names) and [m[1] for m in names] == ["SlowAlone", "SlowOuter", "SlowSum", "SlowOften", "SlowOften"] and \
+        all(20 <= ms < 100 for ms in first.values()) and sum("of that in SlowInner in slow-d0" in l for l in lines) == 1 and \
+        sum("of that in" in l for l in lines) == 1 and any("more times since the last warning" in l for l in lines) and "SLOW done" in text
+    print(f"slow callbacks, {label}: {'ok' if ok else 'FAILED'}", flush=True)
+    if not ok:
+        print("\n".join(lines))
+    return not ok
+
+
 def main():
     server, work = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
     loader, component = Path(sys.argv[3]).resolve(), Path(sys.argv[4]).resolve()
@@ -58,6 +72,8 @@ def main():
         pawn = report(serve(server, work, name, "ERRORS done 1", components=[component]))
         bad += check(f"{name}, Pawn", pawn, expected)
         bad += check(f"{name}, compiled", report(serve(server, work, name, "ERRORS done 1", loader, work / "plain" / (name + EXT), components=[component])), expected, pawn)
+    for label, script in (("Pawn", None), ("compiled", work / "plain" / ("slow-d0" + EXT))):
+        bad += slow(label, serve(server, work, "slow-d0", "SLOW done", loader if script else None, script, components=[component], settings={"slow_callback_ms": 20}))
     if not WINDOWS:
         plugin = work / "crash-plugin.so"
         subprocess.run(["g++", "-m32", "-shared", "-fPIC", "-nostdlib", "-ffreestanding", str(HERE / "crash-plugin.cpp"), "-o", str(plugin)], check=True)
