@@ -16,6 +16,7 @@ ucell flags() { return 0; }
 void halt(int code) { longjmp(*g_abort, code ? code : -1); }
 void fail(int code, ucell, ucell) { halt(code); }
 void bad_index(ucell, ucell, ucell) { halt(4); }
+void sleep_at(ucell, ucell, ucell, ucell) { halt(12); }
 
 static std::unordered_map<std::string, PublicFn> g_publics;
 

@@ -19,7 +19,7 @@ static int g_error;
 static LogFn logprintf;
 static ExecFn g_exec;
 static unsigned char *g_code;
-static struct Where { ucell at, frm, pri; bool bounds; } g_where; // of the last error
+static struct Where { ucell at, frm, pri; bool rerun; ucell stk; } g_where; // of the last error
 static ucell g_base, g_frame[3], *g_patched, g_original[2]; // see hand_over
 static ucell g_back, g_back_end, g_fail, g_fail_end; // the two stubs, normally where IMG says
 static const ucell *g_before; // the code without redirects, while the script is being watched
@@ -32,6 +32,7 @@ bool pawn2native_detach(void *amx);
 static void take_over();
 static AmxCallback g_previous;
 enum : ucell { MAGIC = 0x40000000, RETURN = 0x7F000000, FAILED };
+enum { SLEEP = 12, GENERAL = 27, PAUSED = 2000, SLEEPS }; // our own: a native paused the script, or a "sleep" statement
 
 #ifdef _WIN32
 #define EXPORT __declspec(dllexport)
@@ -55,29 +56,45 @@ __attribute__((noinline)) void halt(int code) {
 
 __attribute__((noinline, cold)) void fail(int code, ucell at, ucell frm) {
 	SHELL->cip = (cell)at; SHELL->frm = (cell)frm;
-	g_where = { at, frm, 0, false };
+	g_where = { at, frm, 0, false, frm };
 	halt(code);
+}
+__attribute__((noinline, cold)) void native_error(ucell result, ucell at, ucell frm) {
+	if (SHELL->error != SLEEP) fail(SHELL->error, at, frm);
+	g_where.pri = result; // everything else is in the AMX already
+	halt(PAUSED);
+}
+__attribute__((noinline, cold)) void sleep_at(ucell at, ucell frm, ucell stk, ucell pri) {
+	SHELL->cip = (cell)at; SHELL->frm = (cell)frm;
+	g_where = { at, frm, pri, true, stk };
+	halt(SLEEPS);
 }
 __attribute__((noinline, cold)) void bad_index(ucell at, ucell frm, ucell index) {
 	SHELL->cip = (cell)at; SHELL->frm = (cell)frm;
-	g_where = { at, frm, index, true };
+	g_where = { at, frm, index, true, frm };
 	halt(4);
 }
 
 // Errors are reported by whoever runs the interpreter, such as crashdetect, from the interpreter's own registers.
 // So instead of returning the error, send the interpreter to the instruction that failed: "retn" in the redirect goes
 // to the stub at g_fail, "sysreq.c FAILED; retn", with the stack at three prepared cells.
-// A failed "bounds" is simply run again. In other places a "halt" is put over the (otherwise unused) original code.
+// A failed "bounds" is simply run again, and so is a "sleep". In other places a "halt" is put over the (otherwise unused) original code.
+static int entry_at(ucell at) {
+	int low = 0, high = ENTRY_COUNT;
+	while (high - low > 1) { int mid = (low + high) / 2; (ENTRIES[mid].addr <= at ? low : high) = mid; }
+	return low;
+}
 static bool hand_over(int err, ucell base) {
 	Where &w = g_where;
 	const PublicDef *f = nullptr;
 	for (int i = 0; i < ENTRY_COUNT && ENTRIES[i].addr <= w.at; i++) f = &ENTRIES[i];
 	if (f && err == 3 && w.at < f->end && f->end + 8 <= (f + 1 < ENTRIES + ENTRY_COUNT ? f[1].addr : IMG.code_size)) w.at = f->end;
-	const ucell cells = w.frm - 12; // over the local variables of the function that failed
+	const ucell cells = w.stk - 12; // over the local variables of the function that failed, or below the stack of one that sleeps
+	if (!w.rerun && HELD[entry_at(w.at)]) return false; // its Pawn code is in use, so leave it alone
 	auto stub = [&](ucell from, ucell to) { return from && w.at + 8 > from && w.at < to; };
-	if (!w.at || err == 12 || !g_fail || !f || !f->fn || w.at < f->end || stub(g_fail, g_fail_end) ||
+	if (!w.at || !g_fail || !f || !f->fn || w.at < f->end || stub(g_fail, g_fail_end) ||
 		stub(g_back, g_back_end) || (cell)cells < (cell)HEA + 8 || w.frm > base) return false;
-	if (!w.bounds) {
+	if (!w.rerun) {
 		ucell *c = (ucell *)(g_code + w.at);
 		g_patched = c; g_original[0] = c[0]; g_original[1] = c[1];
 		c[0] = *(ucell *)g_code; c[1] = (ucell)err; // every script starts with "halt 0"
@@ -87,6 +104,31 @@ static bool hand_over(int err, ucell base) {
 	for (int i = 0; i < 3; i++) g_frame[i] = M(base + i * 4);
 	M(base + 4) = g_fail; M(base + 8) = cells - base - 12; // "retn" removes this many bytes of arguments
 	return true;
+}
+
+// The script pauses inside compiled code. The Pawn stack is the same as in the interpreter, return addresses included, so
+// it can continue there: that needs the Pawn code of every function on the stack, without a redirect or stub in the way.
+// Nothing here depends on which native did it. Returns the function that can't continue, or null.
+static const char *blocked(ucell at, ucell frm, ucell base) {
+	for (;; at = M(frm + 4), frm = M(frm)) {
+		const int i = entry_at(at);
+		const PublicDef &e = ENTRIES[i];
+		auto here = [&](ucell stub) { return stub && stub >= e.addr && entry_at(stub) == i; };
+		if (RESUMES[i] < (script_image ? 2 : 1) || (e.fn && at < e.end) || here(g_back) || here(g_fail)) return e.name;
+		HELD[i] = true;
+		if (frm >= base) break;
+	}
+	return nullptr;
+}
+// Whether this runs in an interpreter that compiled code started, see interpret(). The pause would end there.
+static bool nested(ucell frm) {
+	for (ucell next; frm < IMG.stack_top; frm = next) {
+		if (!M(frm + 4)) return false;
+		if (M(frm + 4) == g_back) return true;
+		next = M(frm);
+		if (next <= frm) return false;
+	}
+	return false;
 }
 
 static __attribute__((noinline)) int enter(PublicFn fn, ucell stk, cell *result) {
@@ -165,7 +207,7 @@ static bool move_stubs() { // out of a function that runs as Pawn
 	if (!moved) return true;
 	const ucell room = redirect_size() + 4;
 	for (int i = 0; i < ENTRY_COUNT; i++) {
-		if (!ENTRIES[i].fn || CHANGED[i] || ENTRIES[i].end + room * 2 > entry_end(i)) continue;
+		if (!ENTRIES[i].fn || CHANGED[i] || RESUMES[i] == 2 || HELD[i] || ENTRIES[i].end + room * 2 > entry_end(i)) continue;
 		const ucell old[][2] = { { g_back, g_back_end }, { g_fail, g_fail_end } };
 		for (auto &place : old) // back to normal there
 			for (ucell a = place[0]; a < place[1]; a += 4)
@@ -212,7 +254,12 @@ static void mark_changed() {
 static Regs run_pawn(ucell stk) { return interpret(g_pawn, stk); }
 
 static int callback(AMX *amx, cell index, cell *result, const cell *params) {
-	if ((ucell)index < MAGIC) return g_previous(amx, index, result, params);
+	if ((ucell)index < MAGIC) {
+		const int err = g_previous(amx, index, result, params);
+		if (__builtin_expect(err == SLEEP, 0) && nested((ucell)amx->frm))
+			logprintf("[pawn2native] " SCRIPT_NAME ": '%s' paused, but compiled code is waiting for it", ENTRIES[entry_at(amx->cip)].name);
+		return err;
+	}
 	if ((ucell)index == RETURN) {
 		g_heap = (ucell)amx->hea; g_alt = (ucell)amx->alt;
 		return 0; // *result still holds the return value, "halt 0" comes next
@@ -246,10 +293,26 @@ static int callback(AMX *amx, cell index, cell *result, const cell *params) {
 		memcpy(g_code + entry.addr, redirect, size);
 		M(base + 4) = back;
 	} else err = enter(entry.fn, base + 4, result);
+	if (__builtin_expect(err >= PAUSED, 0)) {
+		const char *why = blocked((ucell)amx->cip, (ucell)amx->frm, base);
+		if (!why && nested(base)) why = "a function that stays in Pawn";
+		if (!why && err == PAUSED) { // the interpreter keeps the registers that we leave in the AMX and returns
+			*result = (cell)g_where.pri;
+			return SLEEP;
+		}
+		if (why || !hand_over(err, base)) {
+			logprintf("[pawn2native] " SCRIPT_NAME ": '%s' tried to pause, but '%s' can't continue in Pawn", entry.name, why ? why : "it");
+			err = amx->error = GENERAL;
+			g_where.at = 0;
+		} else {
+			M(base) = saved; amx->hea = (cell)HEA; amx->stk = (cell)stk;
+			amx->frm = frm; amx->cip = cip; amx->error = 0;
+			return 0;
+		}
+	}
 	M(base) = saved; M(stk) = top;
 	amx->hea = (cell)HEA; amx->stk = (cell)stk;
-	if (err == 12) logprintf("[pawn2native] " SCRIPT_NAME ": '%s' tried to pause inside compiled code, add its native to YIELDS", entry.name);
-	else if (err) logprintf("[pawn2native] " SCRIPT_NAME ": '%s' stopped with error %d", entry.name, err);
+	if (err) logprintf("[pawn2native] " SCRIPT_NAME ": '%s' stopped with error %d", entry.name, err);
 	if (err && !hand_over(err, base)) return err; // cip still says where
 	amx->frm = frm; amx->cip = cip; amx->error = 0;
 	return 0;

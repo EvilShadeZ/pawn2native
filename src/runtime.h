@@ -69,6 +69,11 @@ extern AMX SHELL;
 [[noreturn]] __attribute__((regparm(3))) void bad_index(ucell at, ucell frm, ucell index);
 Regs interpret(ucell addr, ucell stk); // calls a function that stays in Pawn; its arguments and return address are pushed
 ucell flags(); // control register 9
+// How a function can continue in Pawn after a pause, per entry: 0 not at all, 1 if its Pawn code is there, 2 it is meant to.
+extern const unsigned char RESUMES[];
+extern unsigned char HELD[]; // per entry: was on the stack of a paused script, which may still continue there
+[[noreturn]] __attribute__((regparm(3))) void native_error(ucell result, ucell at, ucell frm); // or the native paused the script
+[[noreturn]] void sleep_at(ucell at, ucell frm, ucell stk, ucell pri); // the "sleep" statement
 
 // may_alias-free: every access to the block goes through ucell.
 #define M(a) (*(ucell *)(D + (ucell)(a)))
@@ -119,7 +124,7 @@ static inline ucell sysreq(int idx, ucell stk, ucell frm, ucell at, ucell next) 
 	if (!fn) fail(19, at, frm); // native not found
 	ucell r = (ucell)fn(amx, (const cell *)(D + stk));
 	HEA = hea;
-	if (amx->error) fail(amx->error, at, frm);
+	if (__builtin_expect(amx->error, 0)) native_error(r, at, frm);
 #else
 	SHELL.hea = (cell)HEA; SHELL.stk = (cell)stk; SHELL.frm = (cell)frm;
 	ucell r = (ucell)NATIVES[idx].fn(&SHELL, (const cell *)(D + stk));

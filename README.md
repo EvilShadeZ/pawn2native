@@ -78,7 +78,8 @@ time spent inside natives, plugins or the database stays the same.
 
 ## Limits
 
-- Functions that pause (PawnPlus tasks, `sleep`) stay in Pawn, and so do the functions that call them.
+- Functions that pause (PawnPlus tasks, `sleep`) run compiled until the first pause and continue in Pawn after it.
+  A few can't, such as one that starts with a loop. Those stay in Pawn, and so do the functions that call them.
 - Functions that jump to computed addresses or use their caller's stack frame stay in Pawn. Compiled code can call them.
 - Some libraries change the script's own code while it starts. During startup and the first 200 ticks, functions that were
   changed, and the compiled functions that call them, go back to Pawn. The log says so. Later changes are not noticed.

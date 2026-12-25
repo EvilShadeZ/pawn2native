@@ -80,6 +80,6 @@ main()
 	floats();
 	edge(3);
 	printf("guard %d", gGuard);
-	naps(); // main pauses, so it stays in Pawn and everything above is called from there
+	naps(); // main pauses here and continues in Pawn
 	print("tricks end");
 }

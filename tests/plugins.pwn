@@ -68,7 +68,7 @@ public Compiled(n)
 	return n + 2;
 }
 
-// the same, but pauses afterwards
+// the same, but pauses afterwards, so it is compiled until then
 public Paused(n)
 {
 	printf("paused yields %d", task_yield(n + 1));
