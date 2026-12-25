@@ -3,7 +3,7 @@
 # a native with crashdetect, and PawnPlus after the start (direct.pwn). Every script runs as Pawn and compiled on isolated
 # servers (127.0.0.1), and the output has to be the same.
 # Usage: SERVER=folder [INCLUDES=folder] [PLUGINS=folder] ./run-legacy.sh [work folder]
-# With DIRECT=1, compiled callbacks start directly (direct_callbacks). PORT is the first of about 20 ports to use.
+# With DIRECT=0, direct_callbacks is off. PORT is the first of about 20 ports to use.
 # The server needs crashdetect, PawnPlus and streamer in plugins. Their includes, pp_foreach, pp_hooks and pp_unique
 # (github.com/itsneufox) come from INCLUDES or qawno/include. PLUGINS can hold other versions of the plugins, such as
 # PawnPlus 1.6, which pp_hooks needs for late hooks on callbacks.
@@ -12,13 +12,13 @@ PL="$(realpath "${PLUGINS:-$S/plugins}")"
 I="$(realpath "${INCLUDES:-$S/qawno/include}")"
 cd "$(dirname "$0")"
 O="$(realpath "${1:-$(mktemp -d)}")"; PORT=${PORT:-17800}
-DIRECT_JSON=false; [ -n "$DIRECT" ] && DIRECT_JSON=true
+SETTINGS=; [ "$DIRECT" = 0 ] && SETTINGS='"direct_callbacks":false'
 SCRIPTS="foreach returns pauses threads forks direct streamer crash"
 grep -q PPHooks_HookFunctions "$I/pp_hooks.inc" && SCRIPTS="$SCRIPTS hooks function-hooks"
 
 server() { # folder, script, plugins, last line, output file, port
 	cat > "$1/config.json" <<J
-{"announce":false,"name":"test","rcon":{"enable":false,"password":"local_test_only"},"max_bots":10,"network":{"bind":"127.0.0.1","port":$6,"use_lan_mode":true},"logging":{"enable":false,"use_prefix":false,"use_timestamp":false},"pawn":{"main_scripts":["$2 1"],"side_scripts":[],"legacy_plugins":[$3]},"pawn2native":{"direct_callbacks":$DIRECT_JSON}}
+{"announce":false,"name":"test","rcon":{"enable":false,"password":"local_test_only"},"max_bots":10,"network":{"bind":"127.0.0.1","port":$6,"use_lan_mode":true},"logging":{"enable":false,"use_prefix":false,"use_timestamp":false},"pawn":{"main_scripts":["$2 1"],"side_scripts":[],"legacy_plugins":[$3]},"pawn2native":{$SETTINGS}}
 J
 	(cd "$1" && ulimit -c 0 && exec timeout -k 2 20 ./omp-server > "$5" 2>&1) & local pid=$!
 	for _ in $(seq 100); do grep -q "^$4" "$5" 2>/dev/null && break; kill -0 $pid 2>/dev/null || break; sleep 0.2; done

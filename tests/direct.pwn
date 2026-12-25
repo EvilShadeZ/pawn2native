@@ -1,4 +1,4 @@
-// Callbacks after the start of the server, when "direct_callbacks" starts compiled ones without the interpreter: pauses, errors,
+// Callbacks after the start of the server, when compiled ones start without the interpreter (direct_callbacks): pauses, errors,
 // forks, threads and other uses of PawnPlus that depend on how a callback leaves the script behind. Needs PawnPlus.
 #include <open.mp>
 #include <PawnPlus>

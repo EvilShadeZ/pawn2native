@@ -4,8 +4,8 @@
   python3 compare.py build server-folder work-folder [linux|windows]    compile the scripts
   python3 compare.py run server-folder work-folder loader-component     run and compare them
 
-The server is copied to the work folder and only listens on 127.0.0.1. With DIRECT=1 in the environment, callbacks start directly
-(direct_callbacks). That goes for reports.py and ysi_tests/run.py too.
+The server is copied to the work folder and only listens on 127.0.0.1. With DIRECT=0 in the environment, direct_callbacks
+is off. That goes for reports.py and ysi_tests/run.py too.
 """
 import difflib
 import json
@@ -126,7 +126,7 @@ def serve(server, work, name, end, loader=None, compiled=None, amx=None, age=0, 
     (run / "plugins").mkdir()
     for file in plugins:
         shutil.copy(file, run / "plugins")
-    (run / "config.json").write_text(json.dumps({"pawn2native": {**(settings or {}), **({"direct_callbacks": True} if os.environ.get("DIRECT") else {})},
+    (run / "config.json").write_text(json.dumps({"pawn2native": {**(settings or {}), **({"direct_callbacks": False} if os.environ.get("DIRECT") == "0" else {})},
         "announce": False, "name": "test", "rcon": {"enable": False, "password": "local_test_only"},
         "max_bots": 10, "network": {"bind": "127.0.0.1", "port": port, "use_lan_mode": True},
         "logging": {"enable": True, "file": "log.txt", "use_prefix": False, "use_timestamp": False},

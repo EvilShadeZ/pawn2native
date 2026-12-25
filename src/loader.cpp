@@ -211,9 +211,10 @@ static int initHook(AMX *amx, void *program) {
 	return result;
 }
 
-// With "pawn2native": { "direct_callbacks": true } in config.json, compiled callbacks start directly instead of through the
-// interpreter, and go on in compiled code after a pause. The server and plugins start them with amx_Exec. This hooks it before the plugins load, so one that hooks it as
-// well (PawnPlus for example) still sees every callback first, and gets here when it calls the original.
+// Compiled callbacks start directly instead of through the interpreter, and go on in compiled code after a pause. The server
+// and plugins start them with amx_Exec. This hooks it before the plugins load, so one that hooks it as well (PawnPlus for
+// example) still sees every callback first, and gets here when it calls the original.
+// "pawn2native": { "direct_callbacks": false } in config.json turns it off.
 typedef int (*AmxExec)(AMX *amx, int *result, int index);
 static AmxExec g_exec; // the original
 static std::vector<DirectFn> g_direct;
@@ -234,11 +235,13 @@ struct ExecHook final : ExecHookExtension {
 		done = true;
 		const bool *wanted = g_core->getConfig().getBool("pawn2native.direct_callbacks");
 		IPawnComponent *pawn = components.queryComponent<IPawnComponent>();
-		if (!wanted || !*wanted || !pawn) return;
-		if (crashdetectPlugin(g_core->getConfig()))
-			return logLine("[pawn2native] direct_callbacks doesn't work together with the crashdetect plugin, callbacks start as usual");
+		if ((wanted && !*wanted) || !pawn) return;
+		if (crashdetectPlugin(g_core->getConfig())) {
+			if (wanted) logLine("[pawn2native] direct_callbacks doesn't work together with the crashdetect plugin, callbacks start as usual");
+			return;
+		}
 		g_exec = (AmxExec)hook((unsigned char *)pawn->getAmxFunctions()[7], (void *)execHook);
-		logLine(g_exec ? "[pawn2native] compiled callbacks start directly (direct_callbacks, experimental)"
+		logLine(g_exec ? "[pawn2native] compiled callbacks start directly (direct_callbacks)"
 			: "[pawn2native] direct_callbacks doesn't work with this server version, callbacks start as usual");
 	}
 };

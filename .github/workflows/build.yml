@@ -51,6 +51,9 @@ jobs:
           python3 tests/reports.py build deps/Server out/windows windows
       - name: Test
         run: python3 tests/compare.py run deps/Server out/linux out/pawn2native-loader.so
+      - name: Test without direct_callbacks
+        run: python3 tests/compare.py run deps/Server out/linux out/pawn2native-loader.so
+        env: { DIRECT: "0" }
       - name: Error and crash reports
         run: python3 tests/reports.py deps/Server out/linux out/pawn2native-loader.so out/pawn2native-crashdetect.so
       - name: YSI tests
@@ -96,6 +99,9 @@ jobs:
         with: { name: windows-tests, path: out/windows }
       - name: Test
         run: python tests/compare.py run deps/Server out/windows out/pawn2native-loader.dll
+      - name: Test without direct_callbacks
+        run: python tests/compare.py run deps/Server out/windows out/pawn2native-loader.dll
+        env: { DIRECT: "0" }
       - name: Error and crash reports
         run: python tests/reports.py deps/Server out/windows out/pawn2native-loader.dll out/pawn2native-crashdetect.dll
       - name: YSI tests
