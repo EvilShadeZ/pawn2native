@@ -165,11 +165,11 @@ def script(a, tmp):
         for f in [*work.glob("gen*"), keyfile]:
             f.unlink(missing_ok=True)
         extra = ["--no-inline-floats"] * a.no_inline_floats + ["--windows"] * windows
-        print(run(sys.executable, "-B", SRC / "amx2cpp.py", a.amx, work / "gen.cpp", *extra), end="")
+        print(run(sys.executable, "-B", SRC / "amx2cpp.py", a.amx, work / "gen.cpp", "--plugin", *extra), end="")
         sources = sorted(work.glob("gen*.cpp"), key=lambda f: -f.stat().st_size)
         print(f"compiling {len(sources)} parts...", flush=True)
         with cf.ThreadPoolExecutor(a.jobs) as pool:
-            list(pool.map(lambda f: run(gxx, *flags, *FREESTANDING, f"-I{SRC}",
+            list(pool.map(lambda f: run(gxx, *flags, *FREESTANDING, f"-I{SRC}", *["-Og"] * (f.name == "gen.long.cpp"),
                                         "-c", f, "-o", f.with_suffix(".o")), sources))
         keyfile.write_text(key.hexdigest())
     objects = sorted(work.glob("gen*.o"))
