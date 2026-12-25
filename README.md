@@ -19,8 +19,14 @@ It needs no changes to the script. Experimental.
    ```
 4. Start the server and look for `compiled code active` in the [log](https://github.com/EvilShadeZ/pawn2native/wiki/Log-messages).
 
-More: [build options](https://github.com/EvilShadeZ/pawn2native/wiki/Build-options), [benchmarks](https://github.com/EvilShadeZ/pawn2native/wiki/Benchmarks), [plugins and libraries](https://github.com/EvilShadeZ/pawn2native/wiki/Plugins-and-libraries),
+More: [build options](https://github.com/EvilShadeZ/pawn2native/wiki/Build-options), [plugins and libraries](https://github.com/EvilShadeZ/pawn2native/wiki/Plugins-and-libraries),
 [what stays in Pawn](https://github.com/EvilShadeZ/pawn2native/wiki/What-stays-in-Pawn), [updating](https://github.com/EvilShadeZ/pawn2native/wiki/Updating), [how it works](https://github.com/EvilShadeZ/pawn2native/wiki/How-it-works).
+
+## Benchmarks
+
+Work done in Pawn, such as loops, arrays and maths, gets much faster. Time spent inside natives, plugins or the database stays the same.
+
+**[See the benchmarks](https://github.com/EvilShadeZ/pawn2native/wiki/Benchmarks)**, with how they were measured and the scripts used.
 
 ## Working on pawn2native
 
