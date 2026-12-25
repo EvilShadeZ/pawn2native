@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 #include "script_api.h"
+#include "direct.h"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -22,6 +23,7 @@
 #include <dlfcn.h>
 #include <sys/mman.h>
 #endif
+#include "hook.h"
 
 static const char FOLDER[] = "scripts";
 static const int WATCH_TICKS = 200; // about a second: some libraries wait a few ticks before they change the script
@@ -44,10 +46,6 @@ static Library openLibrary(const std::string &file) { return LoadLibraryA((std::
 static void *findSymbol(Library library, const char *name) { return (void *)GetProcAddress(library, name); }
 static void closeLibrary(Library library) { FreeLibrary(library); }
 static std::string lastError() { return "Windows error " + std::to_string(GetLastError()); }
-static bool makeWritable(void *code) {
-	DWORD old;
-	return VirtualProtect(code, 5, PAGE_EXECUTE_READWRITE, &old) != 0;
-}
 #else
 static const std::string EXTENSION = ".so";
 typedef void *Library;
@@ -65,10 +63,6 @@ static Library openLibrary(const std::string &file) {
 static void *findSymbol(Library library, const char *name) { return dlsym(library, name); }
 static void closeLibrary(Library library) { dlclose(library); }
 static std::string lastError() { return dlerror(); }
-static bool makeWritable(void *code) {
-	size_t page = (size_t)code & ~(size_t)4095;
-	return !mprotect((void *)page, 8192, PROT_READ | PROT_WRITE | PROT_EXEC);
-}
 #endif
 
 typedef std::filesystem::file_time_type FileTime;
@@ -215,6 +209,39 @@ static int initHook(AMX *amx, void *program) {
 	return result;
 }
 
+// With "pawn2native": { "direct_callbacks": true } in config.json, compiled callbacks start directly instead of through the
+// interpreter. The server and plugins start them with amx_Exec. This hooks it before the plugins load, so one that hooks it as
+// well (PawnPlus for example) still sees every callback first, and gets here when it calls the original.
+typedef int (*AmxExec)(AMX *amx, int *result, int index);
+static AmxExec g_exec; // the original
+static std::vector<DirectFn> g_direct;
+static int execHook(AMX *amx, int *result, int index) {
+	if (index >= 0)
+		for (DirectFn direct : g_direct) {
+			const int answer = direct(amx, result, index);
+			if (answer >= 0) return answer;
+			if (answer == DIRECT_CONTINUE) { index = -2; break; } // AMX_EXEC_CONT
+		}
+	return g_exec(amx, result, index);
+}
+struct ExecHook final : ExecHookExtension {
+	bool done = false;
+	void reset() override {}
+	void install(IComponentList &components) override {
+		if (done) return;
+		done = true;
+		const bool *wanted = g_core->getConfig().getBool("pawn2native.direct_callbacks");
+		IPawnComponent *pawn = components.queryComponent<IPawnComponent>();
+		if (!wanted || !*wanted || !pawn) return;
+		if (crashdetectPlugin(g_core->getConfig()))
+			return logLine("[pawn2native] direct_callbacks doesn't work together with the crashdetect plugin, callbacks start as usual");
+		g_exec = (AmxExec)hook((unsigned char *)pawn->getAmxFunctions()[7], (void *)execHook);
+		logLine(g_exec ? "[pawn2native] compiled callbacks start directly (direct_callbacks, experimental)"
+			: "[pawn2native] direct_callbacks doesn't work with this server version, callbacks start as usual");
+	}
+};
+static ExecHook g_execHook;
+
 struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 	PROVIDE_UID(0x34B828CF3AC46F68);
 	IPawnComponent *pawn = nullptr;
@@ -225,6 +252,7 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 	void onLoad(ICore *core) override {
 		g_core = core;
 		core->getEventDispatcher().addEventHandler(this);
+		addExtension(&g_execHook, false);
 	}
 
 	void loadFolder() {
@@ -252,6 +280,7 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 			FileTime time = std::filesystem::last_write_time(std::string(FOLDER) + "/" + file, error);
 			g_scripts.push_back({ api, false, (StartFn)findSymbol(library, "pawn2native_start"),
 				(WatchFn)findSymbol(library, "pawn2native_watch"), {}, {}, 0 });
+			if (auto direct = (DirectFn)findSymbol(library, "pawn2native_direct")) g_direct.push_back(direct);
 			if (api->image && g_packed) logLine("[pawn2native] only one script can replace an empty one: using %s, not %s", g_packed->name, api->name);
 			else if (api->image) { g_packed = api; g_packedTime = time; }
 		}
@@ -262,6 +291,7 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 		if (!pawn) return logLine("[pawn2native] no Pawn component");
 		loadFolder();
 		pawn->getEventDispatcher().addEventHandler(this);
+		g_execHook.install(*components);
 		if (g_scripts.empty()) return;
 		g_init = (unsigned char *)pawn->getAmxFunctions()[20]; // amx_Init
 		memcpy(g_saved, g_init, 5);

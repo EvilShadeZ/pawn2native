@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent.parent / "src"
+OPTIONAL = "pawn2native_direct"  # see src/direct.h: loader and scripts work with or without it, in every combination
 # One line for every number, never change an old one: files with that number are on people's servers.
 KNOWN = {
     3: "c3f83db184f63d19",
@@ -26,8 +27,8 @@ def shared(api, plugin, loader):
     api = plain(api)
     number = int(re.search(r"PAWN2NATIVE_API=(\d+)", api)[1])
     parts = [re.sub(r"PAWN2NATIVE_API=\d+", "PAWN2NATIVE_API", api)]
-    parts += sorted(re.findall(r'extern"C"EXPORT([^{;]*)', plain(plugin)))
-    parts += sorted(set(re.findall(r'findSymbol\(library,"(\w+)"', plain(loader))))
+    parts += sorted(e for e in re.findall(r'extern"C"EXPORT([^{;]*)', plain(plugin)) if OPTIONAL not in e)
+    parts += sorted(set(re.findall(r'findSymbol\(library,"(\w+)"', plain(loader))) - {OPTIONAL})
     return number, hashlib.sha256("\n".join(parts).encode()).hexdigest()[:16]
 
 

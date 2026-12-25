@@ -1,7 +1,9 @@
 #!/bin/bash
-# Legacy plugins with a compiled script: pp_foreach, PawnPlus threads, return values with pp_hooks, the streamer, and a crash inside a native
-# with crashdetect. Every script runs as Pawn and compiled on isolated servers (127.0.0.1), and the output has to be the same.
+# Legacy plugins with a compiled script: pp_foreach, PawnPlus threads, return values with pp_hooks, the streamer, a crash inside
+# a native with crashdetect, and PawnPlus after the start (direct.pwn). Every script runs as Pawn and compiled on isolated
+# servers (127.0.0.1), and the output has to be the same.
 # Usage: SERVER=folder [INCLUDES=folder] [PLUGINS=folder] ./run-legacy.sh [work folder]
+# With DIRECT=1, compiled callbacks start directly (direct_callbacks). PORT is the first of about 20 ports to use.
 # The server needs crashdetect, PawnPlus and streamer in plugins. Their includes, pp_foreach, pp_hooks and pp_unique
 # (github.com/itsneufox) come from INCLUDES or qawno/include. PLUGINS can hold other versions of the plugins, such as
 # PawnPlus 1.6, which pp_hooks needs for late hooks on callbacks.
@@ -9,13 +11,14 @@ S="$(realpath "${SERVER:?set SERVER to an open.mp server folder with omp-server 
 PL="$(realpath "${PLUGINS:-$S/plugins}")"
 I="$(realpath "${INCLUDES:-$S/qawno/include}")"
 cd "$(dirname "$0")"
-O="$(realpath "${1:-$(mktemp -d)}")"; PORT=17800
-SCRIPTS="foreach returns pauses threads streamer crash"
+O="$(realpath "${1:-$(mktemp -d)}")"; PORT=${PORT:-17800}
+DIRECT_JSON=false; [ -n "$DIRECT" ] && DIRECT_JSON=true
+SCRIPTS="foreach returns pauses threads direct streamer crash"
 grep -q PPHooks_HookFunctions "$I/pp_hooks.inc" && SCRIPTS="$SCRIPTS hooks function-hooks"
 
 server() { # folder, script, plugins, last line, output file, port
 	cat > "$1/config.json" <<J
-{"announce":false,"name":"test","rcon":{"enable":false,"password":"local_test_only"},"max_bots":10,"network":{"bind":"127.0.0.1","port":$6,"use_lan_mode":true},"logging":{"enable":false,"use_prefix":false,"use_timestamp":false},"pawn":{"main_scripts":["$2 1"],"side_scripts":[],"legacy_plugins":[$3]}}
+{"announce":false,"name":"test","rcon":{"enable":false,"password":"local_test_only"},"max_bots":10,"network":{"bind":"127.0.0.1","port":$6,"use_lan_mode":true},"logging":{"enable":false,"use_prefix":false,"use_timestamp":false},"pawn":{"main_scripts":["$2 1"],"side_scripts":[],"legacy_plugins":[$3]},"pawn2native":{"direct_callbacks":$DIRECT_JSON}}
 J
 	(cd "$1" && ulimit -c 0 && exec timeout 20 ./omp-server > "$5" 2>&1) & local pid=$!
 	for _ in $(seq 100); do grep -q "^$4" "$5" 2>/dev/null && break; kill -0 $pid 2>/dev/null || break; sleep 0.2; done
@@ -25,7 +28,7 @@ J
 # and the names of natives are not known in compiled code (see crashdetect in the wiki).
 lines() {
 	if [ "$2" = crash ]; then sed -n '/^crash start/,/Native backtrace/p' "$1" | grep -v 'Native backtrace' | sed 's/ native .*/ native/'
-	else sed -n "/^$2 start/,/^$2 end/p" "$1" | grep -v '^\[connection\]'; fi
+	else sed -n "/^$2 start/,/^$2 end/p" "$1" | grep -v '^\[connection\]\|^\[pawn2native\]'; fi
 }
 check() { # script, plugins, name, port, case
 	local n="$1" out="$O/$3" R="$O/server-$3" last="$1 end" complete="^$1 end" f
@@ -60,7 +63,7 @@ python3 -B ../pawn2native.py --loader "$O/loader.so" > "$O/loader.txt" 2>&1 || {
 build() {
 	LD_LIBRARY_PATH="$S/qawno" "$S/qawno/pawncc" $1.pwn "-i$I" "-i$S/qawno/include" "-o$O/$1" '-;+' '-(+' -d2 > "$O/$1-pawncc.txt" 2>&1 || { cat "$O/$1-pawncc.txt"; return 1; }
 	python3 -B ../pawn2native.py "$O/$1.amx" --work "$O/work-$1" -o "$O/$1.so" > "$O/$1-build.txt" || { cat "$O/$1-build.txt"; return 1; }
-	case $1 in crash) return;; esac # its Pawn functions have no names or lines with --embed
+	case $1 in crash|direct) return;; esac # Pawn functions have no names or lines with --embed, and amx_fork needs the original code
 	python3 -B ../pawn2native.py "$O/$1.amx" --embed --work "$O/work-$1-embed" -o "$O/$1-embed.so" > "$O/$1-embed.txt" || { cat "$O/$1-embed.txt"; return 1; }
 }
 LD_LIBRARY_PATH="$S/qawno" "$S/qawno/pawncc" ../empty.pwn "-o$O/empty" > /dev/null
@@ -78,6 +81,7 @@ start returns '"PawnPlus"' returns
 start returns '"crashdetect","PawnPlus"' returns-crashdetect
 start pauses '"PawnPlus"' pauses
 start threads '"PawnPlus"' threads
+start direct '"PawnPlus"' direct
 start streamer '"streamer"' streamer
 start streamer '"crashdetect","PawnPlus","streamer"' streamer-all
 for c in 1 2 3 4; do start crash '"crashdetect","crash-plugin"' crash-$c $c; done

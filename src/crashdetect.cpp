@@ -48,6 +48,9 @@
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
 #endif
 
+#include "hook.h"
+
+static const UID LOADER = 0x34B828CF3AC46F68; // from loader.cpp
 enum { STUB_RETURN = 0x7F000000 }; // from plugin.cpp: where a Pawn function goes back to compiled code
 enum { HOLLOW = 26 };              // from hollow.py: "halt 26" stands where --embed left out the Pawn code
 enum { CONST_PRI = 11, LCTRL = 31, PUSH_C = 39, PROC_ = 46, CALL = 49, SDIV = 73, SDIV_ALT = 74, UDIV = 76, UDIV_ALT = 77, HALT = 120, BOUNDS = 121,
@@ -915,52 +918,6 @@ static int timedHook(AMX *amx, cell *result, int index) {
 
 // ---- Setting up ----
 
-static bool makeWritable(void *address) {
-#ifdef _WIN32
-	DWORD old;
-	return VirtualProtect(address, 16, PAGE_EXECUTE_READWRITE, &old) != 0;
-#else
-	return !mprotect((void *)((size_t)address & ~(size_t)4095), 8192, PROT_READ | PROT_WRITE | PROT_EXEC);
-#endif
-}
-// Sends every call of the function to the hook. Returns the way to call the original, or null if its start looks unfamiliar.
-static void *hook(unsigned char *function, void *to) {
-	unsigned char *memory;
-	size_t length = 0;
-	auto jump = [](unsigned char *from, void *target) {
-		const int distance = (int)((unsigned char *)target - (from + 5));
-		from[0] = 0xE9;
-		memcpy(from + 1, &distance, 4);
-	};
-	if (function[0] == 0xE9) { // a plugin was here before
-		int distance;
-		memcpy(&distance, function + 1, 4);
-		if (!makeWritable(function)) return nullptr;
-		jump(function, to);
-		return function + 5 + distance;
-	}
-	while (length < 5) {
-		const unsigned char *c = function + length;
-		if (c[0] >= 0x50 && c[0] <= 0x57) length += 1;                                      // push register
-		else if ((c[0] == 0x89 || c[0] == 0x8B) && c[1] >= 0xC0) length += 2;               // mov register, register
-		else if (c[0] == 0x83 && c[1] >= 0xC0) length += 3;                                 // sub esp, small number
-		else if (c[0] == 0x81 && c[1] >= 0xC0) length += 6;                                 // sub esp, number
-		else return nullptr;
-	}
-#ifdef _WIN32
-	memory = (unsigned char *)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-	if (!memory) return nullptr;
-#else
-	memory = (unsigned char *)mmap(nullptr, 64, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	if (memory == MAP_FAILED) return nullptr;
-#endif
-	if (!makeWritable(function)) return nullptr;
-	memcpy(memory, function, length);
-	jump(memory + length, function + length);
-	jump(function, to);
-	return memory;
-}
-
 static int AMXAPI noNatives(AMX *, cell, cell *, const cell *) { return AMX_ERR_NATIVE; }
 // Runs "proc; push.c 0; const.pri X; bounds 1" with known values and looks where the interpreter left them.
 // The interpreter also saves the registers of its caller on the stack. So the values to look for may never be in one of those,
@@ -1593,13 +1550,6 @@ struct CrashDetect final : IComponent, PawnEventHandler, ConsoleEventHandler, Co
 	SemanticVersion componentVersion() const override { return SemanticVersion(0, 4, 0, 0); }
 	void onLoad(ICore *core) override { g_core = core; }
 
-	bool otherCrashdetect() { // it needs to be the first in amx_Exec, and prints the same errors
-		IConfig &config = g_core->getConfig();
-		std::vector<StringView> plugins(config.getStringsCount("pawn.legacy_plugins"));
-		config.getStrings("pawn.legacy_plugins", Span<StringView>(plugins.data(), plugins.size()));
-		for (StringView plugin : plugins) if (!fileName(std::string(plugin.data(), plugin.size())).compare(0, 11, "crashdetect")) return true;
-		return false;
-	}
 	void onInit(IComponentList *components) override {
 		IConfig &config = g_core->getConfig();
 		const bool *wanted = config.getBool("pawn2native.crash_reports");
@@ -1609,12 +1559,14 @@ struct CrashDetect final : IComponent, PawnEventHandler, ConsoleEventHandler, Co
 		g_reports = !wanted || *wanted;
 		g_pawn = components->queryComponent<IPawnComponent>();
 		if (!g_pawn) return;
-		const bool other = otherCrashdetect();
+		const bool other = crashdetectPlugin(config); // prints the same errors
 		if (other && g_reports) {
 			logLine("The crashdetect plugin is installed too, so it does the reports. Remove it from legacy_plugins in config.json to use this one");
 			g_reports = false;
 		}
 		g_alone = !other;
+		if (IComponent *loader = components->queryComponent(LOADER))
+			if (auto *first = queryExtension<ExecHookExtension>(loader)) first->install(*components);
 		exec = (unsigned char *)g_pawn->getAmxFunctions()[7]; // amx_Exec
 		AMX amx;
 		memset(&amx, 0, sizeof amx);

@@ -6,6 +6,7 @@
 // No libc headers: this builds with -m32 without g++-multilib.
 #include "runtime.h"
 #include "script_api.h"
+#include "direct.h"
 #ifndef SCRIPT_NAME
 #define SCRIPT_NAME "script"
 #endif
@@ -19,6 +20,7 @@ static int g_error;
 static LogFn logprintf;
 static ExecFn g_exec;
 static unsigned char *g_code;
+static ucell g_proc, g_sysreq; // these instructions as the server stores them
 static struct Where { ucell at, frm, pri; bool rerun; ucell stk; } g_where; // of the last error
 static ucell g_base, g_frame[3], *g_patched, g_original[2]; // see hand_over
 static ucell g_back, g_back_end, g_fail, g_fail_end; // the two stubs, normally where IMG says
@@ -85,22 +87,27 @@ static int entry_at(ucell at) {
 	return low;
 }
 static void restore_error();
-static bool hand_over(int err, ucell base) {
+// Makes sure that the instruction at g_where fails in the interpreter too. Not possible if its Pawn code isn't there.
+static bool fail_again(int err, ucell base) {
 	Where &w = g_where;
 	const PublicDef *f = nullptr;
 	for (int i = 0; i < ENTRY_COUNT && ENTRIES[i].addr <= w.at; i++) f = &ENTRIES[i];
 	if (f && err == 3 && w.at < f->end && f->end + 8 <= (f + 1 < ENTRIES + ENTRY_COUNT ? f[1].addr : IMG.code_size)) w.at = f->end;
-	const ucell cells = w.stk - 12; // over the local variables of the function that failed, or below the stack of one that sleeps
 	if (!w.rerun && HELD[entry_at(w.at)]) return false; // its Pawn code is in use, so leave it alone
 	auto stub = [&](ucell from, ucell to) { return from && w.at + 8 > from && w.at < to; };
-	if (!w.at || !g_fail || !f || !f->fn || w.at < f->end || stub(g_fail, g_fail_end) ||
-		stub(g_back, g_back_end) || (cell)cells < (cell)HEA + 8 || w.frm > base) return false;
+	if (!w.at || !f || !f->fn || w.at < f->end || stub(g_fail, g_fail_end) || stub(g_back, g_back_end) || w.frm > base) return false;
 	if (!w.rerun) {
 		restore_error(); // an error can stop several functions in a row, each in its own amx_Exec
 		ucell *c = (ucell *)(g_code + w.at);
 		g_patched = c; g_original[0] = c[0]; g_original[1] = c[1];
 		c[0] = *(ucell *)g_code; c[1] = (ucell)err; // every script starts with "halt 0"
 	}
+	return true;
+}
+static bool hand_over(int err, ucell base) {
+	Where &w = g_where;
+	const ucell cells = w.stk - 12; // over the local variables of the function that failed, or below the stack of one that sleeps
+	if (!g_fail || (cell)cells < (cell)HEA + 8 || !fail_again(err, base)) return false;
 	M(cells) = w.frm; M(cells + 4) = w.at; M(cells + 8) = 0;
 	g_base = base;
 	for (int i = 0; i < 3; i++) g_frame[i] = M(base + i * 4);
@@ -322,6 +329,60 @@ static int callback(AMX *amx, cell index, cell *result, const cell *params) {
 	return 0;
 }
 
+// What amx_Exec and callback() do for a compiled callback, but without the interpreter, see direct.h. Which function belongs to
+// the callback is read from the script itself, in case a library changed its table or its code. The AMX ends up like after
+// amx_Exec: PawnPlus and others read it.
+extern "C" EXPORT int pawn2native_direct(void *script, int *result, int index) {
+	AMX *amx = (AMX *)script;
+	if (amx != SHELL || index < 0 || g_starting || amx->callback != callback || (amx->flags & 0xD000) != 0x9000) return DIRECT_NO; // relocated, natives registered, not "browse"
+	const cell *h = (const cell *)(amx->base + 32); // publics natives
+	const unsigned char *entry = amx->base + h[0] + index * *(short *)(amx->base + 10);
+	if (entry >= amx->base + h[1]) return DIRECT_NO;
+	const ucell addr = *(const ucell *)entry;
+	if (addr > IMG.code_size - 12) return DIRECT_NO;
+	const ucell *c = (const ucell *)(g_code + addr);
+	if (c[0] != g_proc || c[1] != g_sysreq || c[2] - MAGIC >= (ucell)ENTRY_COUNT) return DIRECT_NO;
+	const PublicDef &f = ENTRIES[c[2] - MAGIC];
+	const cell stk = amx->stk, hea = amx->hea, bytes = amx->paramcount * 4;
+	if (!f.fn || f.addr != addr || stk > amx->stp || hea < amx->hlw || hea + 128 > stk) return DIRECT_NO; // it reports that
+	restore_error();
+	HEA = (ucell)hea;
+	amx->paramcount = 0;
+	const ucell base = (ucell)stk - 12;
+	M(base + 8) = (ucell)bytes; M(base + 4) = 0; M(base) = 0; // arguments, return address, the caller's frame
+	cell value = 0;
+	int err = enter(f.fn, base + 4, &value);
+	if (__builtin_expect(!err, 1)) {
+		amx->stk = stk + bytes; amx->hea = hea;
+		amx->frm = 0; amx->cip = 8; amx->pri = value; amx->alt = 0; // it returned to the "halt 0" at the start
+		if (result) *result = value;
+		return 0;
+	}
+	if (err >= PAUSED) {
+		const char *why = blocked((ucell)amx->cip, (ucell)amx->frm, base);
+		if (!why) {
+			if (err == SLEEPS) { // the "sleep" itself is still to come
+				amx->cip = (cell)g_where.at; amx->frm = (cell)g_where.frm; amx->stk = (cell)g_where.stk; amx->hea = (cell)HEA;
+			}
+			amx->pri = (cell)g_where.pri; amx->alt = 0;
+			amx->reset_stk = stk + bytes; amx->reset_hea = hea;
+			return err == SLEEPS ? DIRECT_CONTINUE : SLEEP;
+		}
+		logprintf("[pawn2native] " SCRIPT_NAME ": '%s' tried to pause, but '%s' can't continue in Pawn", f.name, why);
+		err = amx->error = GENERAL;
+		g_where.at = 0;
+	}
+	logprintf("[pawn2native] " SCRIPT_NAME ": '%s' stopped with error %d", f.name, err);
+	if (!fail_again(err, base)) {
+		amx->stk = stk + bytes; amx->hea = hea;
+		return err;
+	}
+	amx->cip = (cell)g_where.at; amx->frm = (cell)g_where.frm; amx->pri = (cell)g_where.pri; amx->alt = 0;
+	amx->stk = (cell)base; amx->hea = hea; // the interpreter only needs a valid stack to report the error
+	amx->reset_stk = stk + bytes; amx->reset_hea = hea;
+	return DIRECT_CONTINUE;
+}
+
 extern "C" EXPORT const CompiledScriptApi *pawn2native_script() {
 	static const CompiledScriptApi api = { PAWN2NATIVE_API, SCRIPT_NAME, SOURCE_CRC, script_image, pawn2native_attach, pawn2native_detach };
 	return &api;
@@ -405,6 +466,7 @@ static void take_over() {
 	// amx_Init may have rewritten opcodes to handler addresses, so copy them from existing code
 	ucell proc = *(ucell *)(code + IMG.proc_at);
 	ucell sysreq_c = *(ucell *)(code + IMG.sysreq_at), retn = *(ucell *)(code + IMG.retn_at);
+	g_proc = proc; g_sysreq = sysreq_c;
 	int done = 0, callbacks = 0, left = 0;
 	for (int i = 0; i < ENTRY_COUNT; i++) {
 		if (!ENTRIES[i].fn || (LATE && CHANGED[i])) { left++; continue; }
