@@ -253,11 +253,12 @@ def main():
         # A crash in libc on another thread, called by code that says nothing about how it uses the stack
         subprocess.run(["g++", "-m32", "-shared", "-fPIC", "-nostdlib", "-ffreestanding", "-O1", "-fomit-frame-pointer", "-fno-asynchronous-unwind-tables", "-fno-exceptions",
                         str(HERE / "crash-plugin.cpp"), "-o", str(plugin)], check=True)
-        os.environ["CRASH_THREAD"] = "1"
-        lines = report(serve(copy, work, "crash-d3", "(waits for the end)", components=[component], plugins=[plugin]))
-        del os.environ["CRASH_THREAD"]
-        empty = [l for l in lines if "+0x0 " in l]
-        bad += check("crash on another thread", lines + ["empty: " + str(len(empty))], CRASH_THREAD)
+        for kind in "12":
+            os.environ["CRASH_THREAD"] = kind
+            lines = report(serve(copy, work, "crash-d3", "(waits for the end)", components=[component], plugins=[plugin]))
+            del os.environ["CRASH_THREAD"]
+            empty = [l for l in lines if "+0x0 " in l or "unknown code" in l]
+            bad += check(f"crash on another thread {kind}", lines + [f"empty: {len(empty)}"], CRASH_THREAD)
     return bad
 
 

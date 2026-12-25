@@ -1731,7 +1731,7 @@ static bool readMemory(uintptr_t from, void *to, size_t size) { // false instead
 }
 static bool followsCall(uintptr_t address) {
 	unsigned char b[7]; // the bytes before it
-	if (moduleAt((void *)address).empty() || !readMemory(address - 7, b, 7)) return false;
+	if (!readMemory(address - 7, b, 7)) return false;
 	if (b[2] == 0xE8) {
 		int distance;
 		memcpy(&distance, b + 3, 4);
@@ -1754,8 +1754,10 @@ static NativeFrames nativeFrames(void *address, uintptr_t top) {
 	for (int i = 0; i < count; i++) if (stack[i] == address) from = i; // before that is only this handler
 	bool lost = false;
 	for (int i = from; i < count && !lost; i++) {
-		lost = (uintptr_t)stack[i] < 4096;
+		// Lost: it gives data, or the same again and again. Code made while running has no module either, but follows a call.
+		lost = i > from && moduleAt(stack[i]).empty() && (stack[i] == stack[i - 1] || !followsCall((uintptr_t)stack[i]));
 		if (!lost) frames.known.push_back(stack[i]);
+		else if (stack[i] == stack[i - 1]) frames.known.pop_back();
 	}
 	std::string symbol; // threads and the server itself start in one of these two
 	const std::string last = frames.known.empty() ? "" : fileName(moduleAt(frames.known.back(), nullptr, &symbol));
@@ -1763,7 +1765,7 @@ static NativeFrames nativeFrames(void *address, uintptr_t top) {
 	for (uintptr_t at = top; at < top + 16384 && frames.maybe.size() < 24; at += 4) {
 		uintptr_t value;
 		if (!readMemory(at, &value, 4)) break; // the end of the stack
-		if (!followsCall(value)) continue;
+		if (moduleAt((void *)value).empty() || !followsCall(value)) continue;
 		const auto same = [&](void *a) { return a == (void *)value; };
 		if (std::none_of(frames.known.begin(), frames.known.end(), same) && std::none_of(frames.maybe.begin(), frames.maybe.end(), same)) frames.maybe.push_back((void *)value);
 	}

@@ -11,7 +11,8 @@ extern "C" { char *getenv(const char *); unsigned strlen(const char *); int pthr
 static volatile int length;
 SHOWN void InnerCall(const char *text) { length = strlen(text); length = length + 1; }
 SHOWN void OuterCall(const char *text) { // ebp is an ordinary register here, as in most code without frame pointers
-	asm volatile("push %%ebp; xor %%ebp, %%ebp; push %0; call *%1; pop %0; pop %%ebp" : : "S"(text), "D"(InnerCall) : "eax", "ecx", "edx", "memory", "cc");
+	const void *loop[2] = { loop, getenv("CRASH_THREAD")[0] == '1' ? nullptr : loop }; // looks like a frame that was called by itself, from address 0 or from data
+	asm volatile("push %%ebp; mov %2, %%ebp; push %0; call *%1; pop %0; pop %%ebp" : : "S"(text), "D"(InnerCall), "b"(loop) : "eax", "ecx", "edx", "memory", "cc");
 	length = length + 1;
 }
 static void *thread(void *) { OuterCall((const char *)4); return nullptr; }
