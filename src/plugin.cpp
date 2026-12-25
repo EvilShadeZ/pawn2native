@@ -382,6 +382,65 @@ static const PointDef *point(ucell at) {
 	while (low < high) { const int mid = (low + high) / 2; if (POINTS[mid].at < at) low = mid + 1; else high = mid; }
 	return low < POINT_COUNT && POINTS[low].at == at && !CHANGED[entry_at(at)] ? &POINTS[low] : nullptr;
 }
+// Between thread_detach and thread_attach, PawnPlus continues the script on a thread of its own. It never runs a script on two
+// threads at once: the main thread waits until the other one is done, or waits for a native itself. So the variables here can
+// be shared, but the natives have to go through the callback that PawnPlus gives the script there. Only sync_interrupt stops
+// the thread anywhere to run something else in between. That, and anything not understood, stays in Pawn.
+static AmxCallback g_main_callback;   // g_previous and the natives of the main thread
+static NativeDef *g_main_natives;
+static AmxCallback g_thread_callback; // from PawnPlus
+static unsigned long g_compiled_on;   // the thread that may run compiled code
+static cell g_paused_at;              // where it paused last
+static volatile unsigned long g_busy; // the thread that is running compiled code
+static int on_thread(AMX *amx, cell index, cell *result, const cell *params) {
+	// The main thread can run this script in the meantime.
+	g_previous = g_main_callback; NATIVE_TABLE = g_main_natives;
+	amx->callback = g_thread_callback;
+	const int err = amx->callback(amx, index, result, params);
+	g_thread_callback = amx->callback;
+	amx->callback = callback;
+	g_previous = on_thread; NATIVE_TABLE = THREAD_TABLE;
+	return err;
+}
+static cell thread_native(AMX *amx, const cell *params) { // compiled code calls a native
+	const ucell operand = *(const ucell *)(g_code + amx->cip - (IMG.sysreq_n ? 8 : 4));
+	int index = (int)operand;
+	if (operand >= (ucell)THREAD_NATIVES) // the server put the native's address there
+		for (index = 0; index < THREAD_NATIVES - 1 && (ucell)g_main_natives[index].fn != operand; index++) {}
+	cell result = 0;
+	amx->error = on_thread(amx, index, &result, params);
+	return result;
+}
+struct OnThread {
+	AMX *amx;
+	const unsigned long outer;
+	explicit OnThread(AMX *amx) : amx(amx), outer(g_busy) {
+		if (!outer) {
+			g_main_callback = g_previous; g_main_natives = NATIVE_TABLE;
+			for (int i = 0; i < THREAD_NATIVES; i++) THREAD_TABLE[i].fn = NATIVE_TABLE[i].fn ? thread_native : nullptr;
+		}
+		g_busy = this_thread();
+		g_thread_callback = amx->callback;
+		amx->callback = callback;
+		g_previous = on_thread; NATIVE_TABLE = THREAD_TABLE;
+	}
+	~OnThread() {
+		amx->callback = g_thread_callback;
+		g_previous = g_main_callback; NATIVE_TABLE = g_main_natives;
+		g_busy = outer;
+	}
+};
+static bool thread_allowed(AMX *amx, int index) {
+	const unsigned long id = this_thread();
+	if (!THREAD_NATIVES || (g_busy && g_busy != id)) return false;
+	if (index >= 0) return g_compiled_on == id; // called by a native there
+	const PointDef *p = point((ucell)amx->cip);
+	const bool yes = p && (p->detach ? !(M((ucell)amx->stk + 4) & 2) : g_compiled_on == id && g_paused_at == amx->cip); // 2: sync_interrupt
+	if (yes) g_compiled_on = id;
+	else if (g_compiled_on == id) g_compiled_on = 0;
+	return yes;
+}
+
 struct Resumed { ucell at, frm, stk, pri, alt, base; };
 static Regs go_on(ucell where) {
 	Resumed &r = *(Resumed *)where;
@@ -408,7 +467,6 @@ static int resume(AMX *amx, int *result) {
 	const cell reset_stk = amx->reset_stk, reset_hea = amx->reset_hea;
 	Resumed r = { (ucell)amx->cip, (ucell)amx->frm, (ucell)amx->stk, (ucell)amx->pri, (ucell)amx->alt, (ucell)amx->frm };
 	const int start = entry_at(r.at);
-	if (this_thread() != g_thread || ENTRIES[start].addr == r.at) return DIRECT_NO; // a Pawn function called by compiled code, see interpret()
 	restore_error();
 	if (!point(r.at) || amx->debug != g_debug || amx->stk > amx->stp || amx->hea < amx->hlw || amx->hea + 64 > amx->stk) {
 		HEA = (ucell)amx->hea;
@@ -430,13 +488,7 @@ static int resume(AMX *amx, int *result) {
 // What amx_Exec and callback() do for a compiled callback, but without the interpreter, see direct.h. Which function belongs to
 // the callback is read from the script itself, in case a library changed its table or its code. The AMX ends up like after
 // amx_Exec: PawnPlus and others read it.
-extern "C" EXPORT int pawn2native_direct(void *script, int *result, int index) {
-	AMX *amx = (AMX *)script;
-	if (amx != SHELL) return DIRECT_NO;
-	g_hooked = true;
-	if (g_starting || amx->callback != callback || (amx->flags & 0xD000) != 0x9000) return DIRECT_NO; // relocated, natives registered, not "browse"
-	if (index == -2) return resume(amx, result); // AMX_EXEC_CONT
-	if (index < 0) return DIRECT_NO;
+static int start(AMX *amx, int *result, int index) {
 	const cell *h = (const cell *)(amx->base + 32); // publics natives
 	const unsigned char *entry = amx->base + h[0] + index * *(short *)(amx->base + 10);
 	if (entry >= amx->base + h[1]) return DIRECT_NO;
@@ -456,6 +508,22 @@ extern "C" EXPORT int pawn2native_direct(void *script, int *result, int index) {
 	const int err = enter(f.fn, base + 4, &value);
 	if (__builtin_expect(err, 0)) return stopped(amx, err, f.name, base, stk + bytes, hea);
 	return finished(amx, result, value, 0, 0, stk + bytes, hea);
+}
+extern "C" EXPORT int pawn2native_direct(void *script, int *result, int index) {
+	AMX *amx = (AMX *)script;
+	if (amx != SHELL) return DIRECT_NO;
+	g_hooked = true;
+	if (g_starting || (amx->flags & 0xD000) != 0x9000 || index == -1) return DIRECT_NO; // relocated, natives registered, not "browse"
+	if (index < 0 && ENTRIES[entry_at(amx->cip)].addr == (ucell)amx->cip) return DIRECT_NO; // a Pawn function called by compiled code, see interpret()
+	if (__builtin_expect(this_thread() != g_thread, 0)) {
+		if (!thread_allowed(amx, index)) return DIRECT_NO;
+		OnThread thread(amx);
+		const int answer = index < 0 ? resume(amx, result) : start(amx, result, index);
+		if (index < 0) g_paused_at = amx->cip;
+		return answer;
+	}
+	if (amx->callback != callback) return DIRECT_NO;
+	return index < 0 ? resume(amx, result) : start(amx, result, index); // AMX_EXEC_CONT is -2
 }
 
 extern "C" EXPORT const CompiledScriptApi *pawn2native_script() {

@@ -59,6 +59,8 @@ extern ucell HEA;
 #ifdef PLUGIN
 extern AMX *SHELL;
 extern NativeDef *NATIVE_TABLE;
+extern NativeDef THREAD_TABLE[];
+extern const int THREAD_NATIVES; // 0 if nothing can run on a PawnPlus thread
 #else
 extern AMX SHELL;
 #endif
@@ -73,7 +75,8 @@ ucell flags(); // control register 9
 extern const unsigned char RESUMES[];
 extern unsigned char HELD[]; // per entry: was on the stack of a paused script, which may still continue there
 // The places behind a pause where compiled code can go on, in order: with the registers of the interpreter there.
-struct PointDef { ucell at; Regs (*fn)(ucell at, ucell frm, ucell stk, ucell pri, ucell alt); };
+// detach: that pause is thread_detach.
+struct PointDef { ucell at; Regs (*fn)(ucell at, ucell frm, ucell stk, ucell pri, ucell alt); ucell detach; };
 extern const PointDef POINTS[];
 extern const int POINT_COUNT;
 [[noreturn]] __attribute__((regparm(3))) void native_error(ucell result, ucell at, ucell frm); // or the native paused the script

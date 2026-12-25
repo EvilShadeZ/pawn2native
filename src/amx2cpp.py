@@ -113,8 +113,8 @@ FAST_MATHS = {
 # Functions that can reach one keep running as bytecode. One that is missing here is reported when it pauses.
 YIELDS = re.compile(r"^(task_(wait|detach|detach_bound)|wait_(ms|ticks)|thread_(attach|detach|fix|sync)|debug_symbol_call(_list)?|"
                     r"amx_(alloc|commit|fork|fork_end|free|parallel_begin|parallel_end|tailcall))$")
-# Of those, the ones that only wait. A function that calls one runs compiled until it pauses, the rest of it as Pawn.
-WAITS = re.compile(r"^(task_(wait|detach|detach_bound)|wait_(ms|ticks))$")
+# Of those, the ones that only wait or change the thread. A function that calls one runs compiled until it pauses, the rest of it as Pawn.
+WAITS = re.compile(r"^(task_(wait|detach|detach_bound)|wait_(ms|ticks)|thread_(attach|detach|sync))$")
 
 
 # g++ -O2 is very slow on thousands of checks in a row (44 s for 7600). A function without loops that has this many goes
@@ -673,8 +673,11 @@ def main():
     w("extern const unsigned char RESUMES[] = {" + ",".join(str(
         0 if a not in bodies else 2 if a in reach and a not in reason else
         int(a in pawn_only or size[a] < room or resumes(amx, bodies[a], tables, ends[a]))) for a in sorted(starts)) + "};")
+    detaches = {a + 8 for a, name, args in ins if name == "sysreq.c" and amx.natives[args[0]][0] == "thread_detach"} & set(points_of)
+    # Natives go through this table on a PawnPlus thread, see on_thread in plugin.cpp.
+    w(f"#ifdef PLUGIN\nNativeDef THREAD_TABLE[{len(amx.natives) if detaches else 1}];\n#endif\nextern const int THREAD_NATIVES = {len(amx.natives) if detaches else 0};")
     w("".join(f"Regs f{f:x}(ucell at, ucell frm, ucell stk, ucell pri, ucell alt);\n" for f in sorted(set(points_of.values()))) +
-      "extern const PointDef POINTS[] = {" + "".join(f"{{{t}u,f{f:x}}}," for t, f in sorted(points_of.items())) + f"{{0,0}}}};\nextern const int POINT_COUNT = {len(points_of)};")
+      "extern const PointDef POINTS[] = {" + "".join(f"{{{t}u,f{f:x},{int(t in detaches)}}}," for t, f in sorted(points_of.items())) + f"{{0,0,0}}}};\nextern const int POINT_COUNT = {len(points_of)};")
     w("const PublicDef PUBLICS[] = {" + "".join(f'{{"{n}",f{a:x},{a}u,1,0}},' for n, a in amx.publics) + "{0,0,0,0,0}};")
     w(f"const PublicFn MAIN = {'f%x' % amx.main if amx.main in starts else '0'};")
     open(dst, "w").write("\n".join(out) + "\n")
