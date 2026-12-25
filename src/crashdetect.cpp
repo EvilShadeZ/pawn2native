@@ -20,7 +20,6 @@
 #include <filesystem>
 #include <map>
 #include <mutex>
-#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1233,12 +1232,12 @@ static bool takeSample(Sample &sample) {
 
 static void profileThread() {
 	Profile &p = g_profile;
-	std::minstd_rand random((unsigned)__rdtsc());
-	std::uniform_int_distribution<int> pause(500, 1500); // not in step with timers
+	unsigned random = (unsigned)__rdtsc();
 	const auto start = Clock::now();
 	auto last = start;
 	while (!p.stop && last - start < std::chrono::seconds(p.seconds)) {
-		std::this_thread::sleep_for(std::chrono::microseconds(pause(random)));
+		random = random * 1664525 + 1013904223;
+		std::this_thread::sleep_for(std::chrono::microseconds(500 + (random >> 8) % 1000)); // uneven, not to be in step with timers
 		std::lock_guard<std::mutex> lock(g_scriptsLock);
 		for (Script *s : g_scripts) readCompiled(*s);
 		Sample sample;
