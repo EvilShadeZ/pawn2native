@@ -39,19 +39,26 @@ jobs:
       - name: Build the loader
         run: |
           python3 pawn2native.py --loader out/pawn2native-loader.so --sdk deps/sdk --amx-headers deps/pawn/source
-          strip -s out/pawn2native-loader.so
+          python3 pawn2native.py --crashdetect out/pawn2native-crashdetect.so --sdk deps/sdk --amx-headers deps/pawn/source
+          strip -s out/pawn2native-loader.so out/pawn2native-crashdetect.so
       - name: Compile the test scripts for Linux and Windows
         run: |
           python3 tests/compare.py build deps/Server out/linux linux
           python3 tests/compare.py build deps/Server out/windows windows
           python3 tests/ysi_tests/run.py build deps/Server out/linux/ysi deps/ysi linux
           python3 tests/ysi_tests/run.py build deps/Server out/windows/ysi deps/ysi windows
+          python3 tests/reports.py build deps/Server out/linux linux
+          python3 tests/reports.py build deps/Server out/windows windows
       - name: Test
         run: python3 tests/compare.py run deps/Server out/linux out/pawn2native-loader.so
+      - name: Error and crash reports
+        run: python3 tests/reports.py deps/Server out/linux out/pawn2native-loader.so out/pawn2native-crashdetect.so
       - name: YSI tests
         run: python3 tests/ysi_tests/run.py run deps/Server out/linux/ysi out/pawn2native-loader.so
       - uses: actions/upload-artifact@v4
         with: { name: loader-linux, path: out/pawn2native-loader.so }
+      - uses: actions/upload-artifact@v4
+        with: { name: crashdetect-linux, path: out/pawn2native-crashdetect.so }
       - uses: actions/upload-artifact@v4
         with: { name: windows-tests, path: out/windows }
   windows:
@@ -74,6 +81,11 @@ jobs:
             /Ideps\pawn\source /Ideps\sdk\include /Ideps\sdk\lib\glm /Ideps\sdk\lib\robin-hood-hashing\src\include ^
             /Ideps\sdk\lib\span-lite\include /Ideps\sdk\lib\string-view-lite\include ^
             src\loader.cpp /Foout\ /Fe:out\pawn2native-loader.dll
+          cl /nologo /LD /MT /O2 /EHsc /std:c++17 /W0 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DHAVE_STDINT_H ^
+            /Dnssv_CONFIG_SELECT_STRING_VIEW=nssv_STRING_VIEW_NONSTD /Dspan_CONFIG_SELECT_SPAN=span_SPAN_NONSTD ^
+            /Ideps\pawn\source /Ideps\sdk\include /Ideps\sdk\lib\glm /Ideps\sdk\lib\robin-hood-hashing\src\include ^
+            /Ideps\sdk\lib\span-lite\include /Ideps\sdk\lib\string-view-lite\include ^
+            src\crashdetect.cpp /Foout\ /Fe:out\pawn2native-crashdetect.dll
       - name: Download the server
         shell: bash
         run: |
@@ -84,10 +96,15 @@ jobs:
         with: { name: windows-tests, path: out/windows }
       - name: Test
         run: python tests/compare.py run deps/Server out/windows out/pawn2native-loader.dll
+      - name: Error and crash reports
+        run: python tests/reports.py deps/Server out/windows out/pawn2native-loader.dll out/pawn2native-crashdetect.dll
       - name: YSI tests
         run: python tests/ysi_tests/run.py run deps/Server out/windows/ysi out/pawn2native-loader.dll
       - uses: actions/upload-artifact@v4
         with: { name: loader-windows, path: out/pawn2native-loader.dll }
+      - uses: actions/upload-artifact@v4
+        if: success() || failure() # to look at it when its tests fail
+        with: { name: crashdetect-windows, path: out/pawn2native-crashdetect.dll }
   single-file:
     needs: [linux, windows]
     runs-on: ubuntu-26.04 # its g++ and Python go into the Linux file

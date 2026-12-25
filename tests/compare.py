@@ -71,7 +71,7 @@ def other_versions(work, target):
             sys.exit(f"{name} version: the build failed")
 
 
-def serve(server, work, name, end, loader=None, compiled=None, amx=None, age=0, folder="server", port=17794, side=None):
+def serve(server, work, name, end, loader=None, compiled=None, amx=None, age=0, folder="server", port=17794, side=None, components=(), plugins=(), settings=None):
     run = work / folder
     shutil.rmtree(run, ignore_errors=True)
     shutil.copytree(server, run, ignore=shutil.ignore_patterns("qawno", "*-loader.*", "scripts", "filterscripts", "gamemodes", "plugins"))
@@ -89,11 +89,16 @@ def serve(server, work, name, end, loader=None, compiled=None, amx=None, age=0, 
         shutil.copy(compiled, run / "scripts")
         if side:
             shutil.copy(compiled.with_name(side + EXT), run / "scripts")
-    (run / "config.json").write_text(json.dumps({
+    for file in components:
+        shutil.copy(file, run / "components")
+    (run / "plugins").mkdir()
+    for file in plugins:
+        shutil.copy(file, run / "plugins")
+    (run / "config.json").write_text(json.dumps({"pawn2native": settings or {},
         "announce": False, "name": "test", "rcon": {"enable": False, "password": "local_test_only"},
         "max_bots": 10, "network": {"bind": "127.0.0.1", "port": port, "use_lan_mode": True},
         "logging": {"enable": True, "file": "log.txt", "use_prefix": False, "use_timestamp": False},
-        "pawn": {"main_scripts": [f"{name} 1"], "side_scripts": [f"filterscripts/{side}"] if side else [], "legacy_plugins": []}}))
+        "pawn": {"main_scripts": [f"{name} 1"], "side_scripts": [f"filterscripts/{side}"] if side else [], "legacy_plugins": [Path(f).stem for f in plugins]}}))
     log = run / "log.txt"
     text = ""
     with open(run / "output.txt", "wb") as output:
@@ -120,7 +125,7 @@ def own_lines(text, start, end):
         return []
     first = next(i for i, l in enumerate(lines) if l.strip().startswith(start))
     last = next((i for i, l in enumerate(lines) if l.strip().startswith(end)), len(lines))
-    return [l for l in lines[first:last + 1] if not l.startswith(("TIME", "[pawn2native]", "Legacy Network"))]
+    return [l for l in lines[first:last + 1] if not l.startswith(("TIME", "[pawn2native]", "[crashdetect]", "Legacy Network"))]
 
 
 def compare(server, work, loader):
