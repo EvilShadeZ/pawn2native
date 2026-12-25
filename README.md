@@ -37,7 +37,7 @@ To build the Linux loader yourself, you also need the open.mp SDK (`--sdk` or `$
 ```bash
 python3 pawn2native.py --loader path/to/server/components/pawn2native-loader.so
 ```
-`--crashdetect FILE` does the same for the optional [error reports and profiles](https://github.com/EvilShadeZ/pawn2native/wiki/Error-reports-and-profiles).
+`--crashdetect FILE` does the same for the optional [pawn2native-crashdetect](https://github.com/EvilShadeZ/pawn2native/wiki/pawn2native-crashdetect).
 
 ## Files
 
@@ -52,7 +52,7 @@ python3 pawn2native.py --loader path/to/server/components/pawn2native-loader.so
 | `src/plugin.cpp`, `src/script_api.h` | the part inside each compiled script that connects it |
 | `tests/compare.sh`, `tests/compare-server.sh` | small scripts, compiled against interpreted |
 | `tests/compare.py` | the same on Linux and Windows, run by GitHub for every change |
-| `tests/reports.py`, `tests/mistakes.pwn` | what that component reports, for Pawn and compiled scripts |
+| `tests/reports.py`, `tests/mistakes.pwn`, `tests/dropin.pwn` | what that component reports, for Pawn and compiled scripts |
 | `tests/api_version.py` | fails when the part shared by loader and scripts changes without a new version number |
 | `tests/ysi_tests/` | YSI 5 scripts that check every answer, `run.py` there runs them as Pawn and compiled |
 | `tests/run-legacy.sh` | legacy plugins: pp_foreach, pp_hooks, streamer, and a crash with crashdetect. Linux only |
