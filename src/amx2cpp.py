@@ -100,6 +100,8 @@ FLOAT_INLINE = {
 # Functions that can reach one keep running as bytecode. One that is missing here is reported when it pauses.
 YIELDS = re.compile(r"^(task_(wait|detach|detach_bound)|wait_(ms|ticks)|thread_(attach|detach|fix|sync)|debug_symbol_call(_list)?|"
                     r"amx_(alloc|commit|fork|fork_end|free|parallel_begin|parallel_end|tailcall))$")
+# Of those, the ones that only wait. A function that calls one runs compiled until it pauses, the rest of it as Pawn.
+WAITS = re.compile(r"^(task_(wait|detach|detach_bound)|wait_(ms|ticks))$")
 
 
 # g++ -O2 is very slow on thousands of checks in a row (44 s for 7600). A function without loops that has this many goes
@@ -174,9 +176,9 @@ def blocker(amx, name, args):
     """Why this instruction keeps its function in the interpreter, or None."""
     if name in ("sysreq.c", "sysreq.n"):
         nat = amx.natives[args[0]][0]
-        return nat if YIELDS.match(nat) else None
-    if name == "halt" and args[0] in (0, 12):
-        return "sleep" if args[0] else "stops the script without an error"
+        return nat if YIELDS.match(nat) and not WAITS.match(nat) else None
+    if name == "halt" and args[0] == 0:
+        return "stops the script without an error"
     if name in ("lctrl", "sctrl") and args[0] == 6 or name in (
             "none", "ret", "call.pri", "jrel", "sysreq.pri", "jump.pri", "file", "line", "symbol", "srange", "symtag"):
         return " ".join([name] + [str(v) for v in args])
@@ -235,6 +237,53 @@ def takes_register(body):
         if name in COND or name in ("jump", "switch", "halt") or known == {"pri", "alt"}:
             return False
     return False
+
+
+def reads_alt(body, tables, i):
+    """Whether the code from this instruction on uses what alt held before. After a pause it isn't there any more."""
+    index = {a: n for n, (a, _, _) in enumerate(body)}
+    todo, seen = [i], set()
+    while todo:
+        i = todo.pop()
+        if i in seen or i >= len(body):
+            continue
+        seen.add(i)
+        _, name, args = body[i]
+        if name in ("call", "retn", "halt", "stack", "casetbl"):  # a called function doesn't look at it, "stack" sets it
+            continue
+        if name == "switch":
+            todo += [index[t] for t in tables[args[0]][1::2] if t in index]
+            continue
+        if name == "jump" or name in COND:
+            if "alt" in COND.get(name, ""):
+                return True
+            todo += [index[args[0]]] * (args[0] in index) + [i + 1] * (name != "jump")
+            continue
+        code = re.sub(r"POP\((\w+)\)", r"\1=0", CODE.get(name, ""))
+        if re.search(r"\balt\b(?!=[^=])", code):
+            return True
+        if not re.search(r"\balt=[^=]", code):
+            todo.append(i + 1)
+    return False
+
+
+def resumes(amx, body, tables, end, reach=None):
+    """Whether this function can continue in Pawn after a pause. Its first instructions, up to "end", are gone. With
+    "reach", only look at the places where a pause is expected."""
+    if any(body[0][0] < t < end for _, name, args in body
+           for t in (args[:1] if name == "jump" or name in COND else tables[args[0]][1::2] if name == "switch" else [])):
+        return False
+    for i, (a, name, args) in enumerate(body):
+        if name in ("sysreq.c", "sysreq.n"):
+            stops = not reach or YIELDS.match(amx.natives[args[0]][0])
+        elif name == "call":
+            stops = not reach or args[0] in reach
+        else:
+            stops = name == "halt" and args[0] == 12
+        # A "sleep" is run by the interpreter itself, so it has to be there too.
+        if stops and ((a if name == "halt" else a + 4 + 4 * len(args)) < end or name != "call" and reads_alt(body, tables, i + 1)):
+            return False
+    return True
 
 
 def changes_arguments(body):
@@ -369,11 +418,29 @@ def analyse(amx):
         hit = next((c for c in cs if c in direct), None)
         if f not in reason and hit is not None:
             reason[f] = f"{direct[hit]} {hit:#x}"
-    pausing = {f for f, body in funcs if any(
-        name in ("sysreq.c", "sysreq.n") and YIELDS.match(amx.natives[args[0]][0]) or name == "halt" and args[0] in (0, 12)
-        for _, name, args in body)}
-    if not stub_place(ins, funcs, size, reason):
+    # Functions that can be on the stack when the script pauses. Each has to be able to continue in Pawn.
+    reach = {f for f, body in funcs if any(name in ("sysreq.c", "sysreq.n") and YIELDS.match(amx.natives[args[0]][0]) or
+                                           name == "halt" and args[0] == 12 for _, name, args in body)}
+    grew = True
+    while grew:
+        more = {f for f, cs in calls.items() if f not in reach and cs & reach}
+        reach |= more
+        grew = bool(more)
+    room = redirect_size(ins)
+    for f, body in funcs:
+        if f in reach and f not in reason and size[f] >= room and \
+                not resumes(amx, body, tables, boundary(body, f + size[f], f + room), reach):
+            reason[f] = "can't continue after a pause"
+    # A pause can't go through compiled code that waits for a function in Pawn, so the callers of those stay too.
+    pausing = {f for f in reason if f in reach} | {f for f, body in funcs if any(name == "halt" and args[0] == 0 for _, name, args in body)}
+    back = stub_place(ins, funcs, size, reason.keys() | reach)
+    if not back:
         pausing |= set(reason)
+    if not back or not stub_place(ins, funcs, size, reason.keys() | reach, -4, back[1]):
+        for f, body in funcs:
+            if any(name == "halt" and args[0] == 12 for _, name, args in body):
+                reason.setdefault(f, "sleep")
+                pausing.add(f)
     grew = True
     while grew:  # the callers of functions that pause stay too
         grew = False
@@ -383,7 +450,7 @@ def analyse(amx):
                 pausing.add(f)
                 reason.setdefault(f, f"calls {hit:#x}")
                 grew = True
-    return ins, funcs, tables, stubs, starts, size, calls, reason
+    return ins, funcs, tables, stubs, starts, size, calls, reason, reach
 
 
 def main():
@@ -392,7 +459,7 @@ def main():
     windows = "--windows" in sys.argv
     plugin = "--plugin" in sys.argv  # leaves out the script's data, which only tests/host.cpp needs
     amx = Amx(src)
-    ins, funcs, tables, stubs, starts, size, calls, reason = analyse(amx)
+    ins, funcs, tables, stubs, starts, size, calls, reason, reach = analyse(amx)
     out = ['#include "runtime.h"']
     w = out.append
     h = data_hash(amx.data)
@@ -403,8 +470,8 @@ def main():
     if not plugin:
         w("static const ucell DATA[] = {" + ",".join(f"{v}u" for v in amx.data) + "};")
     w("NativeDef NATIVES[] = {" + "".join(f'{{"{n}",0}},' for n, _ in amx.natives) + "{0,0}};\n#endif")
-    back = stub_place(ins, funcs, size, reason) or (0, 0)
-    failed = stub_place(ins, funcs, size, reason, -4, back[1]) or (0, 0)
+    back = stub_place(ins, funcs, size, reason.keys() | reach) or (0, 0)
+    failed = stub_place(ins, funcs, size, reason.keys() | reach, -4, back[1]) or (0, 0)
     w(f"const Image IMG = {{DATA, {len(amx.data) * 4}u, {amx.heap_start}u, {amx.stack_top}u, "
       f"{len(amx.code) * 4}u, {h}u, {first.get('proc', 0)}u, {first.get('sysreq.c', first.get('sysreq.n', 0))}u, "
       f"{first.get('retn', 0)}u, {0 if 'sysreq.c' in first else 1}u, "
@@ -419,7 +486,7 @@ def main():
 
     def guard(a):
         return f"if(__builtin_expect(CHANGED[{number[a]}],0)) return interpret({a}u,stk); " if late else ""
-    w(f"extern const bool LATE = {int(late)};\nunsigned char CHANGED[{len(starts)}];")
+    w(f"extern const bool LATE = {int(late)};\nunsigned char CHANGED[{len(starts)}], HELD[{len(starts)}];")
     edges = [] if late else [(number[c], number[f]) for f, cs in sorted(calls.items()) if f not in reason
                              for c in sorted(cs) if c not in reason]
     w("const CallDef CALLS[] = {" + "".join(f"{{{c},{f}}}," for c, f in edges) + f"{{0,0}}}};\nconst int CALL_COUNT = {len(edges)};")
@@ -487,6 +554,8 @@ def main():
                 t = tables[args[0]]
                 cases = "".join(f"case {v}u: goto L{to:x};" for v, to in cases_found(t, windows))
                 w(f"switch(pri) {{ {cases} default: goto L{t[1]:x}; }}")
+            elif name == "halt" and args[0] == 12:
+                w(f"sleep_at({a}u,frm,stk,pri);")
             elif name == "stack":
                 w(f"alt=stk; stk+={x};" + (f" STKCHK({a}u);" if args[0] >> 31 else f" STKLOW({a}u);" if args[0] > locals_size else ""))
             elif name == "heap" and args[0] >> 31:
@@ -524,6 +593,10 @@ def main():
         f'{{"{names.get(a) or f"function {a:#x}"}",{0 if a in pawn_only or size[a] < room else f"f{a:x}"},{a}u,{int(a in names)},{ends.get(a, a + room)}u}},'
         for a in sorted(starts)) + "};")
     w(f"const int ENTRY_COUNT = {len(starts)};")
+    bodies = dict(funcs)
+    w("extern const unsigned char RESUMES[] = {" + ",".join(str(
+        0 if a not in bodies else 2 if a in reach and a not in reason else
+        int(a in pawn_only or size[a] < room or resumes(amx, bodies[a], tables, ends[a]))) for a in sorted(starts)) + "};")
     w("const PublicDef PUBLICS[] = {" + "".join(f'{{"{n}",f{a:x},{a}u,1,0}},' for n, a in amx.publics) + "{0,0,0,0,0}};")
     w(f"const PublicFn MAIN = {'f%x' % amx.main if amx.main in starts else '0'};")
     open(dst, "w").write("\n".join(out) + "\n")

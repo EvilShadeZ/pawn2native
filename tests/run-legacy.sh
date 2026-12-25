@@ -10,7 +10,7 @@ PL="$(realpath "${PLUGINS:-$S/plugins}")"
 I="$(realpath "${INCLUDES:-$S/qawno/include}")"
 cd "$(dirname "$0")"
 O="$(realpath "${1:-$(mktemp -d)}")"; PORT=17800
-SCRIPTS="foreach returns streamer crash"
+SCRIPTS="foreach returns pauses streamer crash"
 grep -q PPHooks_HookFunctions "$I/pp_hooks.inc" && SCRIPTS="$SCRIPTS hooks function-hooks"
 
 server() { # folder, script, plugins, last line, output file, port
@@ -76,6 +76,7 @@ start foreach '"PawnPlus"' foreach
 start foreach '"crashdetect","PawnPlus"' foreach-crashdetect
 start returns '"PawnPlus"' returns
 start returns '"crashdetect","PawnPlus"' returns-crashdetect
+start pauses '"PawnPlus"' pauses
 start streamer '"streamer"' streamer
 start streamer '"crashdetect","PawnPlus","streamer"' streamer-all
 for c in 1 2 3 4; do start crash '"crashdetect","crash-plugin"' crash-$c $c; done
