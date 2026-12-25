@@ -79,6 +79,34 @@ What one round does:
 These are small loops on a Ryzen 7 5800X (Linux, `-O1`), not a real gamemode: work done in Pawn gets much faster, while
 time spent inside natives, plugins or the database stays the same.
 
+### With `--fast-maths`
+
+Time for one call of each native in [`tests/bench-maths.pwn`](tests/bench-maths.pwn). **Lower is faster.**
+
+| Native | Pawn | Compiled | Compiled with `--fast-maths` |
+|---|---|---|---|
+| `floatround` | 107 ns | 94 ns | **3.0 ns** |
+| `floatround`, `floatround_floor` | 107 ns | 93 ns | **3.0 ns** |
+| `floatround`, `floatround_ceil` | 107 ns | 94 ns | **2.9 ns** |
+| `floatround`, `floatround_tozero` | 105 ns | 94 ns | **2.8 ns** |
+| `asin` | 56 ns | 48 ns | **24 ns** |
+| `acos` | 55 ns | 46 ns | **19 ns** |
+| `atan` | 49 ns | 41 ns | **15 ns** |
+| `atan2` | 74 ns | 60 ns | **32 ns** |
+| `floatsin` | 63 ns | 31 ns | **27 ns** |
+| `floatcos` | 60 ns | 31 ns | **27 ns** |
+| `floattan` | 69 ns | 41 ns | **38 ns** |
+| `floatsqroot` | 18 ns | 5.3 ns | **4.3 ns** |
+| `floatabs` | 19 ns | 5.1 ns | **3.9 ns** |
+| `min` | 16 ns | 4.0 ns | **2.6 ns** |
+| `max` | 16 ns | 4.0 ns | **2.6 ns** |
+| `clamp` | 16 ns | 5.1 ns | **3.0 ns** |
+| *the loop without a native, floats* | 12 ns | 3.9 ns | 3.9 ns |
+| *the loop without a native, integers* | 10 ns | 1.4 ns | 1.4 ns |
+
+Every time includes the loop around the call, which reads a number from an array and adds up the results. The last two rows show
+how much of it that is. Each number is the middle one of five server starts on the same PC as above. Windows was not measured.
+
 ## Limits
 
 - Functions that pause (PawnPlus tasks, `sleep`) run compiled until the first pause and continue in Pawn after it.
@@ -115,7 +143,7 @@ time spent inside natives, plugins or the database stays the same.
 | `tests/compare.py` | the same on Linux and Windows, run by GitHub for every change |
 | `tests/ysi_tests/` | YSI 5 scripts that check every answer, `run.py` there runs them as Pawn and compiled |
 | `tests/run-legacy.sh` | legacy plugins: pp_foreach, pp_hooks, streamer, and a crash with crashdetect. Linux only |
-| `tests/bench.pwn` | the speed tests above |
+| `tests/bench.pwn`, `tests/bench-maths.pwn` | the speed tests above |
 | `tests/run-gamemode.sh` | runs a real gamemode with no network and a fake database |
 
 The tests need a server folder: `SERVER=path/to/server tests/compare.sh`.
