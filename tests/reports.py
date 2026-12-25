@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Checks the reports of the crashdetect component: the same for Pawn and compiled scripts, and with the right contents.
+
+  python3 reports.py build server-folder work-folder [linux|windows]    compile the scripts
+  python3 reports.py server-folder work-folder loader-component crashdetect-component
+"""
+import difflib
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import compare
+from compare import EXT, HERE, PAWN2NATIVE, WINDOWS, serve
+
+# What has to be in the report of errors.pwn, with -d3 and with -d0.
+EXPECTED = ("Error in errors-d3: array index out of bounds|  Index 50, but the array has 10 elements (0 to 9)|  Callback: Bounds|"
+            "  #0 ReadGlobal (i=50) at errors.pwn:8|  #1 Middle (i=50) at errors.pwn:13|  #2 Bounds (i=50) at errors.pwn:36",
+            "Error in errors-d3: division by zero|  Callback: Division|  #0 Divide (a=7, b=0) at errors.pwn:17",
+            "  #2 CallsPawn (i=60) at errors.pwn:33|  #3 Mixed (i=60) at errors.pwn:46",
+            "  Called by CallLocalFunction, from Nested in errors-d3|  #3 Nested (i=70) at errors.pwn:51")
+EXPECTED_D0 = ("Error in errors-d0: division by zero|  Callback: Division", "Error in errors-d0: invalid memory access|  Callback: Address")
+CRASH = ("The server crashed while crash-d3 was running: invalid memory access|  Last native called: CrashNow|  Callback: OnGameModeInit|"
+         "  #0 Deep (n=2, f=1.500000, text=\"direct\") at crash.pwn:15", "  Crashed in: crash-plugin.so")
+
+
+def build(server, work, target):
+    qawno = server / "qawno"
+    for name in ("errors-d3", "errors-d0", "crash-d3"):
+        source, level = name.split("-")
+        env = dict(compare.os.environ, LD_LIBRARY_PATH=str(qawno))
+        subprocess.run([str(c) for c in (qawno / ("pawncc.exe" if WINDOWS else "pawncc"), HERE / f"{source}.pwn", f"-i{qawno / 'include'}",
+                                         f"-o{work / name}", "-;+", "-(+", f"-{level}")], env=env, check=True)
+        ext = ".dll" if target == "windows" else ".so"
+        subprocess.run([*PAWN2NATIVE, str(work / f"{name}.amx"), "--target", target, "-o", str(work / "plain" / (name + ext))], check=True)
+
+
+def report(text):
+    return [l.removeprefix("[crashdetect] ") for l in text.splitlines() if l.startswith("[crashdetect] ")]
+
+
+def check(label, lines, expected, same=None):
+    text = "|".join(lines)
+    missing = [e for e in expected if e not in text]
+    # Compiled code knows the exact line in one more case.
+    differ = [l for l in difflib.ndiff(same or lines, lines) if l[0] in "+-" and "#0 Deep" not in l]
+    print(f"{label}: {'FAILED' if missing or differ else 'ok'}", flush=True)
+    if missing or differ:
+        print("\n".join(["missing:", *missing, "different from Pawn:", *differ, "report:", *lines]))
+    return bool(missing or differ)
+
+
+def main():
+    server, work = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+    loader, component = Path(sys.argv[3]).resolve(), Path(sys.argv[4]).resolve()
+    bad = 0
+    for name, expected in (("errors-d3", EXPECTED), ("errors-d0", EXPECTED_D0)):
+        pawn = report(serve(server, work, name, "ERRORS done 1", components=[component]))
+        bad += check(f"{name}, Pawn", pawn, expected)
+        bad += check(f"{name}, compiled", report(serve(server, work, name, "ERRORS done 1", loader, work / "plain" / (name + EXT), components=[component])), expected, pawn)
+    if not WINDOWS:
+        plugin = work / "crash-plugin.so"
+        subprocess.run(["g++", "-m32", "-shared", "-fPIC", "-nostdlib", "-ffreestanding", str(HERE / "crash-plugin.cpp"), "-o", str(plugin)], check=True)
+        copy = work / "crash-server"
+        shutil.rmtree(copy, ignore_errors=True)
+        shutil.copytree(server, copy, ignore=shutil.ignore_patterns("qawno", "plugins"))
+        (copy / "scriptfiles").mkdir(exist_ok=True)
+        (copy / "scriptfiles/case.txt").write_text("1")
+        for label, script in (("Pawn", None), ("compiled", work / "plain" / ("crash-d3" + EXT))):
+            text = serve(copy, work, "crash-d3", "Crashed in", loader if script else None, script, components=[component], plugins=[plugin])
+            bad += check(f"crash-d3, {label}", report(text), CRASH)
+    return bad
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 5 and "build" not in sys.argv:
+        sys.exit(__doc__)
+    if sys.argv[1] == "build":
+        build(Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve(), sys.argv[4] if len(sys.argv) > 4 else "windows" if WINDOWS else "linux")
+    else:
+        sys.exit(main())

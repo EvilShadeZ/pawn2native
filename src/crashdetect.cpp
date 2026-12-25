@@ -1,0 +1,855 @@
+// Optional open.mp component: reports script errors and server crashes, with the script, the callback and (for scripts compiled
+// with -d2 or -d3) the function, line and values. For compiled scripts and plain Pawn. Needs the open.mp SDK.
+//
+// It replaces nothing: amx_Exec, which starts every callback, first notes what it is about to run. Everything else happens only
+// after something went wrong. The interpreter forgets most of its registers when it stops with an error, but they are still on
+// the C stack right after it returned. Where exactly is measured once at startup with a tiny script, see calibrate().
+#include <sdk.hpp>
+#include <Server/Components/Pawn/pawn.hpp>
+#include <algorithm>
+#include <cmath>
+#include <csignal>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <string>
+#include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <intrin.h>
+#define NOINLINE __declspec(noinline)
+#define UNLIKELY(x) (x)
+#else
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <sys/mman.h>
+#include <ucontext.h>
+#include <unistd.h>
+#define NOINLINE __attribute__((noinline))
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
+#endif
+
+enum { STUB_RETURN = 0x7F000000 }; // from plugin.cpp: where a Pawn function goes back to compiled code
+enum { HOLLOW = 26 };              // from hollow.py: "halt 26" stands where --embed left out the Pawn code
+enum { CONST_PRI = 11, PUSH_C = 39, PROC = 46, CALL = 49, SDIV = 73, SDIV_ALT = 74, UDIV = 76, UDIV_ALT = 77, HALT = 120, BOUNDS = 121,
+	SYSREQ_C = 123, CASETBL = 130, SYSREQ_N = 135, OPCODES = 158 };
+// Operands per opcode, from amx.h. casetbl is as long as its first operand says.
+static const char OPERANDS[OPCODES + 1] =
+	"0111111110111111111111101010111110000011110011000101111111111111100011110000000000000001100110000000"
+	"0000011001100011011111010000010001020022223333444455552222";
+
+static ICore *g_core;
+static IPawnComponent *g_pawn;
+typedef int (*ExecFn)(AMX *amx, cell *result, int index);
+static ExecFn g_exec; // the original amx_Exec
+
+static void logLine(const char *format, ...) {
+	char line[1024];
+	va_list args;
+	va_start(args, format);
+	vsnprintf(line, sizeof line, format, args);
+	va_end(args);
+	g_core->printLn("[crashdetect] %s", line);
+}
+
+// ---- What is running ----
+
+struct Running { // one amx_Exec, kept on the C stack
+	AMX *amx;
+	int index;
+	cell stk, cip, frm; // of the AMX when it started, so of the function that was running before
+	Running *outer;
+	// After a native ran another callback in this script, the AMX still says where that one ended. Then the place is the one before.
+	cell endCip = -1, endFrm = 0, beforeCip = 0, beforeFrm = 0;
+	std::pair<cell, cell> place() const {
+		if (amx->cip == endCip && amx->frm == endFrm) return { beforeCip, beforeFrm };
+		return { cell(amx->cip), cell(amx->frm) };
+	}
+};
+static Running *g_running;
+static uintptr_t g_thread; // plugins can run scripts in other threads, those are left alone
+static inline uintptr_t thisThread() {
+#ifdef _WIN32
+	return __readfsdword(0x18);
+#else
+	uintptr_t id;
+	__asm__("movl %%gs:0, %0" : "=r"(id));
+	return id;
+#endif
+}
+
+// ---- Scripts ----
+
+#pragma pack(push, 1)
+struct DebugHeader { int size; unsigned short magic; char file, amx; short flags; unsigned short files, lines, symbols, tags, automatons, states; };
+struct DebugLine { ucell address; int line; };
+struct DebugSymbol { cell address; short tag; ucell start, end; char ident, vclass; short dims; char name[1]; };
+#pragma pack(pop)
+enum { VARIABLE = 1, REFERENCE, ARRAY, REFARRAY, FUNCTION = 9 };
+
+struct Script {
+	AMX *amx;
+	std::string name;             // empty: not known yet
+	std::vector<ucell> functions; // where each one starts
+	std::vector<std::pair<ucell, int>> natives; // every native call: the address after it, and which one
+	std::vector<char> debug;      // the debug information from the .amx, if it has any
+	std::vector<std::pair<ucell, const char *>> files;
+	const DebugLine *lines = nullptr;
+	size_t lineCount = 0;
+	std::vector<const DebugSymbol *> symbols;
+	std::map<short, const char *> tags;
+};
+static std::vector<Script *> g_scripts;
+static ucell g_opcodes[OPCODES]; // how each opcode looks in memory: on Linux the server replaces them with addresses
+
+static Script *find(AMX *amx) {
+	for (Script *s : g_scripts) if (s->amx == amx) return s;
+	return nullptr;
+}
+static const AMX_HEADER *header(AMX *amx) { return (const AMX_HEADER *)amx->base; }
+static ucell codeSize(AMX *amx) { return header(amx)->dat - header(amx)->cod; }
+static unsigned char *data(AMX *amx) { return amx->data ? amx->data : amx->base + header(amx)->dat; }
+static cell memory(AMX *amx, cell address) { return *(cell *)(data(amx) + address); }
+static bool isMemory(AMX *amx, cell address) { return address >= 0 && !(address & 3) && address < amx->stp; }
+static bool isCode(AMX *amx, cell address) { return address > 0 && !(address & 3) && (ucell)address < codeSize(amx); }
+static ucell code(AMX *amx, cell address) { return isCode(amx, address) || !address ? *(ucell *)(amx->base + header(amx)->cod + address) : 0; }
+
+// Calls found(address, opcode) for every instruction in code that uses these opcodes.
+template <class Found> static void instructions(const unsigned char *code, const ucell *opcodes, ucell from, ucell to, Found found) {
+	std::map<ucell, int> known;
+	for (int i = 0; i < OPCODES; i++) known[opcodes[i]] = i;
+	while (from < to) {
+		auto op = known.find(*(const ucell *)(code + from));
+		if (op == known.end()) { from += 4; continue; } // not from the compiler, try the next cell
+		found(from, op->second);
+		from += op->second == CASETBL ? from + 8 <= to ? 12 + *(const ucell *)(code + from + 4) * 8 : 4 : 4 + (OPERANDS[op->second] - '0') * 4;
+	}
+}
+static void readCode(Script &s, const unsigned char *code, const ucell *opcodes) {
+	const ucell size = codeSize(s.amx);
+	s.functions.clear();
+	s.natives.clear();
+	instructions(code, opcodes, 0, size, [&](ucell at, int op) {
+		if (op == PROC) s.functions.push_back(at);
+		if (op == SYSREQ_C && at + 8 <= size) s.natives.push_back({ at + 8, *(const int *)(code + at + 4) });
+		if (op == SYSREQ_N && at + 12 <= size) s.natives.push_back({ at + 12, *(const int *)(code + at + 4) });
+	});
+}
+static ucell functionAt(Script &s, ucell address) {
+	auto next = std::upper_bound(s.functions.begin(), s.functions.end(), address);
+	return next == s.functions.begin() ? 0 : next[-1];
+}
+static ucell functionEnd(Script &s, ucell start) {
+	auto next = std::upper_bound(s.functions.begin(), s.functions.end(), start);
+	return next == s.functions.end() ? codeSize(s.amx) : *next;
+}
+
+static void readDebug(Script &s) {
+	const char *p = s.debug.data(), *end = p + s.debug.size();
+	auto text = [&](const char *name) -> const char * { // the end of the name, or null
+		const char *zero = name < end ? (const char *)memchr(name, 0, end - name) : nullptr;
+		return zero ? zero + 1 : nullptr;
+	};
+	const DebugHeader &h = *(const DebugHeader *)p;
+	p += sizeof h;
+	for (int i = 0; i < h.files && p; i++) {
+		if (p + 4 > end) return;
+		s.files.push_back({ *(const ucell *)p, p + 4 });
+		p = text(p + 4);
+	}
+	if (!p) return;
+	s.lines = (const DebugLine *)p;
+	auto lineAt = [&](size_t i) { return (const char *)&s.lines[i + 1] <= end ? s.lines[i].address : 0; };
+	// The count has only 16 bits. The addresses go up, so they tell whether there are more.
+	s.lineCount = h.lines;
+	while (s.lineCount && lineAt(s.lineCount) > lineAt(s.lineCount - 1) && lineAt(s.lineCount + 65535)) s.lineCount += 65536;
+	p = (const char *)&s.lines[s.lineCount];
+	if (p > end) { s.lineCount = 0; return; }
+	for (int i = 0; i < h.symbols; i++) {
+		const DebugSymbol *symbol = (const DebugSymbol *)p;
+		if (p + sizeof *symbol > end || !(p = text(symbol->name)) || symbol->dims < 0) return;
+		p += symbol->dims * 6;
+		s.symbols.push_back(symbol);
+	}
+	for (int i = 0; i < h.tags && p && p + 2 < end; i++) {
+		s.tags[*(const short *)p] = p + 2;
+		p = text(p + 2);
+	}
+}
+
+// The server doesn't say which file a script came from, so look for the .amx with the same contents. Nothing in the script has
+// run at this point, so its variables are still as in the file.
+static bool readFile(Script &s, const std::filesystem::path &path) {
+	FILE *f = fopen(path.string().c_str(), "rb");
+	if (!f) return false;
+	const AMX_HEADER &h = *header(s.amx);
+	std::vector<char> file;
+	AMX_HEADER other;
+	bool same = fread(&other, sizeof other, 1, f) == 1 && other.magic == h.magic && other.cod == h.cod && other.dat == h.dat && other.hea == h.hea &&
+		other.stp == h.stp && other.cip == h.cip && other.publics == h.publics && other.natives == h.natives &&
+		other.libraries == h.libraries && other.nametable == h.nametable && other.size >= h.cod;
+	if (same) {
+		std::error_code error;
+		file.resize((size_t)std::filesystem::file_size(path, error));
+		rewind(f);
+		same = !error && fread(file.data(), 1, file.size(), f) == file.size() && file.size() >= (size_t)other.size;
+	}
+	fclose(f);
+	if (same && (other.flags & AMX_FLAG_COMPACT)) { // the opposite of compact() in hollow.py
+		std::vector<ucell> cells;
+		const char *p = &file[h.cod], *end = &file[other.size];
+		while (p < end) {
+			ucell c = *p & 0x40 ? ~0u : 0;
+			do c = c << 7 | (*p & 0x7F); while (*p++ & 0x80 && p < end);
+			cells.push_back(c);
+		}
+		std::vector<char> plain(file.begin(), file.begin() + h.cod);
+		plain.insert(plain.end(), (const char *)cells.data(), (const char *)(cells.data() + cells.size()));
+		same = plain.size() == (size_t)h.hea;
+		plain.insert(plain.end(), file.begin() + other.size, file.end());
+		file.swap(plain);
+		other.size = h.hea;
+	}
+	if (!same || memcmp(&file[h.publics], s.amx->base + h.publics, h.natives - h.publics) ||
+		memcmp(&file[h.nametable], s.amx->base + h.nametable, h.cod - h.nametable)) return false;
+	if (memcmp(&file[h.dat], data(s.amx), h.hea - h.dat)) return false;
+	s.name = path.stem().string();
+	ucell plain[OPCODES];
+	for (int i = 0; i < OPCODES; i++) plain[i] = i;
+	readCode(s, (const unsigned char *)&file[h.cod], plain); // with --embed most of the code is only in this file
+	const DebugHeader *debug = (const DebugHeader *)&file[other.size];
+	if ((other.flags & AMX_FLAG_DEBUG) && file.size() >= other.size + sizeof *debug && debug->magic == 0xF1EF) {
+		s.debug.assign(file.begin() + other.size, file.end());
+		readDebug(s);
+	}
+	return true;
+}
+static void identify(Script &s) {
+	std::vector<std::filesystem::path> paths;
+	IConfig &config = g_core->getConfig();
+	for (const char *key : { "pawn.main_scripts", "pawn.side_scripts" }) { // first the ones in use, for copies under other names
+		std::vector<StringView> names(config.getStringsCount(key));
+		config.getStrings(key, Span<StringView>(names.data(), names.size()));
+		for (StringView name : names) {
+			std::string file(name.data(), name.size());
+			file = file.substr(0, file.find(' ')); // "gamemode 1"
+			if (file.size() < 4 || file.compare(file.size() - 4, 4, ".amx")) file += ".amx";
+			paths.push_back(file);
+			paths.push_back("gamemodes/" + file);
+		}
+	}
+	for (const char *folder : { "gamemodes", "filterscripts" }) {
+		std::error_code error;
+		std::vector<std::filesystem::path> found;
+		for (const auto &entry : std::filesystem::directory_iterator(folder, error)) if (entry.path().extension() == ".amx") found.push_back(entry.path());
+		std::sort(found.begin(), found.end());
+		paths.insert(paths.end(), found.begin(), found.end());
+	}
+	for (const auto &path : paths) if (readFile(s, path)) return;
+}
+
+// ---- Modules: which .so or .dll an address is in ----
+
+static std::string moduleAt(void *address, uintptr_t *offset = nullptr, std::string *symbol = nullptr) {
+#ifdef _WIN32
+	HMODULE module;
+	char path[MAX_PATH];
+	if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)address, &module) ||
+		!GetModuleFileNameA(module, path, MAX_PATH)) return "";
+	if (offset) *offset = (uintptr_t)address - (uintptr_t)module;
+	return path;
+#else
+	Dl_info info;
+	if (!dladdr(address, &info) || !info.dli_fname) return "";
+	if (offset) *offset = (uintptr_t)address - (uintptr_t)info.dli_fbase;
+	if (symbol && info.dli_sname) *symbol = info.dli_sname;
+	return info.dli_fname;
+#endif
+}
+static std::string fileName(const std::string &path) { return path.substr(path.find_last_of("/\\") + 1); }
+// The compiled script that runs this one, or nothing: it answers the script's native calls.
+static std::string compiledFile(AMX *amx) {
+	const std::string path = moduleAt((void *)amx->callback);
+	const std::string folder = path.substr(0, path.find_last_of("/\\") + 1);
+	return folder.size() > 8 && !folder.compare(folder.size() - 8, 7, "scripts") ? path : "";
+}
+static const std::string &nameOf(Script &s) {
+	if (s.name.empty()) { // --embed without the .amx on the server: the compiled file has the name
+		s.name = fileName(compiledFile(s.amx));
+		s.name = s.name.substr(0, s.name.rfind('.'));
+	}
+	static const std::string unknown = "a script";
+	return s.name.empty() ? unknown : s.name;
+}
+
+// ---- Describing a place in a script ----
+
+static const char *nameAt(AMX *amx, int table, int next, int index) { // of a public or native function
+	const AMX_HEADER &h = *header(amx);
+	if (index < 0 || !h.defsize || index >= (next - table) / h.defsize) return nullptr;
+	const AMX_FUNCSTUBNT *entry = (const AMX_FUNCSTUBNT *)(amx->base + table + index * h.defsize);
+	return h.defsize == sizeof *entry ? (const char *)amx->base + entry->nameofs : ((const AMX_FUNCSTUB *)entry)->name;
+}
+static std::string callback(AMX *amx, int index) {
+	if (index == AMX_EXEC_MAIN) return "main";
+	const char *name = nameAt(amx, header(amx)->publics, header(amx)->natives, index);
+	return name ? name : index == AMX_EXEC_CONT ? "a function that had paused" : "unknown";
+}
+// The native that was called right before this address.
+static std::string nativeBefore(Script &s, cell cip) {
+	auto call = std::lower_bound(s.natives.begin(), s.natives.end(), std::make_pair((ucell)cip, -1));
+	if (call == s.natives.end() || call->first != (ucell)cip) return "";
+	const char *name = nameAt(s.amx, header(s.amx)->natives, header(s.amx)->libraries, call->second);
+	return name ? name : "";
+}
+static int lineAt(Script &s, ucell address) {
+	auto next = std::upper_bound(s.lines, s.lines + s.lineCount, address, [](ucell a, const DebugLine &l) { return a < l.address; });
+	return next == s.lines ? 0 : next[-1].line + 1;
+}
+static std::string placeIn(Script &s, ucell function) { // the lines of a whole function: "hud.inc:205-210"
+	int first = 0, last = 0;
+	const char *file = "";
+	for (auto &f : s.files) if (f.first < functionEnd(s, function)) file = f.second;
+	for (size_t i = 0; i < s.lineCount; i++) {
+		if (s.lines[i].address < function || s.lines[i].address >= functionEnd(s, function)) continue;
+		const int line = s.lines[i].line + 1;
+		first = first ? std::min(first, line) : line;
+		last = std::max(last, line);
+	}
+	if (!first) return "";
+	return fileName(file) + ":" + std::to_string(first) + (first < last ? "-" + std::to_string(last) + ", exact line not known" : "");
+}
+static std::string placeAt(Script &s, ucell address) { // "hud.inc:210", or nothing
+	const char *file = nullptr;
+	for (auto &f : s.files) if (f.first <= address) file = f.second;
+	const int line = s.lineCount ? lineAt(s, address) : 0;
+	return file && line ? fileName(file) + ":" + std::to_string(line) : "";
+}
+
+static ucell sizeOf(const DebugSymbol &v) { return *(const ucell *)(v.name + strlen(v.name) + 3); } // of an array with one dimension
+static std::string valueOf(Script &s, const DebugSymbol &v, cell frm) {
+	AMX *amx = s.amx;
+	char text[64];
+	cell at = frm + v.address;
+	if (!isMemory(amx, at)) return "?";
+	if (v.ident == REFERENCE || v.ident == REFARRAY) {
+		at = memory(amx, at);
+		if (!isMemory(amx, at)) return "?";
+	}
+	if (v.ident == ARRAY || v.ident == REFARRAY) { // shown if it is text
+		if (v.dims > 1) return "[...]";
+		const ucell size = v.dims == 1 ? sizeOf(v) : 0; // 0: not known
+		auto numbers = [&] {
+			std::string list = "{";
+			for (ucell i = 0; i < size && i < 8 && isMemory(amx, at + i * 4); i++) list += (i ? ", " : "") + std::to_string((int)memory(amx, at + i * 4));
+			return size ? list + (size > 8 ? ", ...}" : "}") : "[...]";
+		};
+		std::string result = "\"";
+		const bool packed = (ucell)memory(amx, at) > 0xFFFFFF;
+		for (int i = 0; i < 80; i++) {
+			const cell from = packed ? at + (i & ~3) : at + i * 4;
+			if (!isMemory(amx, from)) break;
+			const ucell c = packed ? (ucell)memory(amx, from) >> (24 - (i & 3) * 8) & 255 : memory(amx, from);
+			if (!i && !c) // an empty text, unless there are numbers after it
+				for (ucell j = 1; j < size && isMemory(amx, at + j * 4); j++) if (memory(amx, at + j * 4)) return numbers();
+			if (!c) return result + "\"";
+			if (c < 32 || c > 255 || c == 127) return numbers();
+			result += (char)c;
+		}
+		return result + "...\"";
+	}
+	const cell value = memory(amx, at);
+	auto tag = s.tags.find(v.tag);
+	if (tag != s.tags.end() && !strcmp(tag->second, "Float")) snprintf(text, sizeof text, "%f", amx_ctof(value));
+	else if (tag != s.tags.end() && !strcmp(tag->second, "bool") && (value & ~1) == 0) return value ? "true" : "false";
+	else snprintf(text, sizeof text, "%d", (int)value);
+	return text;
+}
+// "name=value, ..." of the arguments, or of the other variables that exist at this address.
+static std::string values(Script &s, ucell start, ucell address, cell frm, bool arguments) {
+	std::vector<const DebugSymbol *> found;
+	auto next = std::upper_bound(s.lines, s.lines + s.lineCount, address, [](ucell a, const DebugLine &l) { return a < l.address; });
+	// Compiled code reports an error through the interpreter, see hand_over in plugin.cpp. For that it writes over three cells.
+	const bool lost = !arguments && isMemory(s.amx, frm - 12) && memory(s.amx, frm - 12) == frm && !memory(s.amx, frm - 4) &&
+		(ucell)memory(s.amx, frm - 8) == address - 4;
+	const ucell statement = next == s.lines ? 0 : next[-1].address;
+	for (const DebugSymbol *v : s.symbols) {
+		if (v->ident < VARIABLE || v->ident > REFARRAY || v->vclass != 1 || (v->address > 0) != arguments) continue;
+		if (v->start < start || v->start > address || v->end <= address) continue;
+		if (!arguments && lost && v->address + cell(v->ident == ARRAY && v->dims == 1 ? sizeOf(*v) * 4 : 4) > -12) continue;
+		if (!arguments && v->start > statement) continue; // this statement is the one that creates it, so it has no value yet
+		found.push_back(v);
+	}
+	std::stable_sort(found.begin(), found.end(), [&](const DebugSymbol *a, const DebugSymbol *b) { return arguments ? a->address < b->address : a->address > b->address; });
+	std::string result;
+	for (const DebugSymbol *v : found) result += (result.empty() ? "" : ", ") + std::string(v->name) + "=" + valueOf(s, *v, frm);
+	return result;
+}
+
+// ---- The functions that were running ----
+
+struct Frame { ucell address; cell frm; }; // the instruction's last cell, and the function's stack frame or 0
+typedef std::vector<Frame> Trace;
+
+static ucell target(AMX *amx, cell back) { // the function that the call before this address goes to
+	const ucell to = code(amx, back - 4), start = (ucell)(uintptr_t)(amx->base + header(amx)->cod);
+	return to < codeSize(amx) ? to : to - start; // the server turns these into real addresses while it loads the script
+}
+static ucell publicAddress(AMX *amx, int index) {
+	return index < 0 ? header(amx)->cip : ((const AMX_FUNCSTUBNT *)(amx->base + header(amx)->publics + index * header(amx)->defsize))->address;
+}
+static bool isCall(AMX *amx, cell back) {
+	const ucell op = code(amx, back - 8);
+	return op == g_opcodes[CALL] || (op == g_opcodes[HALT] && code(amx, back - 4) == HOLLOW);
+}
+static bool isStub(AMX *amx, cell back) { return isCode(amx, back) && code(amx, back + 4) == STUB_RETURN; }
+// From a function to the one that was started by the server, or by compiled code. False if that is not where the frames lead.
+static bool follow(const Running &r, ucell address, cell frm, Trace &trace) {
+	AMX *amx = r.amx;
+	for (;;) { // ends, because every frame is above the one before
+		if (!isMemory(amx, frm) || !isMemory(amx, frm + 8)) return false;
+		trace.push_back({ address, frm });
+		const cell next = memory(amx, frm), back = memory(amx, frm + 4);
+		if (!back) return r.index == AMX_EXEC_CONT || frm == r.stk - 12;
+		if (isStub(amx, back)) return r.index == AMX_EXEC_CONT && frm == r.stk - 4;
+		if (!isCode(amx, back) || !isCall(amx, back) || next <= frm) return false;
+		address = back - 4;
+		frm = next;
+	}
+	return false;
+}
+
+// The registers that the interpreter left on the C stack. Offsets in cells, from the top of the copy.
+enum { LEFTOVER = 96 };
+static ucell g_leftover[LEFTOVER];
+static int g_pri = -1, g_frm = -1;
+// Reads below the stack pointer on purpose. Its own frame is far smaller than amx_Exec's, whose variables are at the other end.
+NOINLINE static void copyLeftover(volatile ucell *top) {
+	for (int i = 0; i < LEFTOVER; i++) g_leftover[i] = top[-1 - i];
+}
+// All calls of the original go through here, so that the distance to its variables is always the same.
+NOINLINE static int run(AMX *amx, cell *result, int index) {
+	volatile ucell top = 0;
+	const int error = g_exec(amx, result, index);
+	if (UNLIKELY(error && error != AMX_ERR_SLEEP)) copyLeftover(&top);
+	return error;
+}
+
+static bool fails(int error) { return error != AMX_ERR_NONE && error != AMX_ERR_SLEEP; }
+
+struct Problem {
+	int error;
+	cell cip;      // right after the instruction, if that is known
+	bool exact;    // whether trace[0].address is the instruction
+	bool complete; // whether the trace goes all the way to the callback
+	bool hasIndex;
+	cell index;    // of the array
+	Trace trace;
+};
+static Problem examine(Script &s, const Running &r, int error) {
+	AMX *amx = r.amx;
+	Problem p = { error, 0, false, false, false, 0, {} };
+	// A failed index check always leaves its own address, but nothing about the function's frame.
+	const bool index = error == AMX_ERR_BOUNDS && amx->error != error && code(amx, amx->cip - 8) == g_opcodes[BOUNDS];
+	const cell cip = p.cip = index ? cell(amx->cip) : r.place().first, frm = r.place().second;
+	const cell left = g_frm < 0 ? 0 : (cell)g_leftover[g_frm];
+	const bool halted = code(amx, cip - 8) == g_opcodes[HALT] && code(amx, cip - 4) == (ucell)error; // also how compiled code reports
+	const bool native = amx->error == error && !nativeBefore(s, cip).empty();
+	if (halted || native) {
+		p.exact = true;
+		p.complete = follow(r, cip - 4, frm, p.trace);
+	} else if (index) {
+		p.exact = true;
+		const ucell address = cip - 4, start = functionAt(s, address);
+		auto fits = [&](cell frm) { // whether this is the frame of the function that failed
+			Trace trace;
+			if (!isMemory(amx, frm) || !follow(r, address, frm, trace)) return false;
+			const cell back = memory(amx, frm + 4);
+			ucell to = start;
+			if (isCode(amx, back) && code(amx, back - 8) == g_opcodes[CALL]) to = target(amx, back);
+			else if (!back && r.index >= AMX_EXEC_MAIN) to = publicAddress(amx, r.index);
+			if (to != start && code(amx, to) == g_opcodes[PROC]) return false; // else it picks a version for the current state
+			p.trace.swap(trace);
+			return true;
+		};
+		if (fits(left)) {
+			p.complete = p.hasIndex = true;
+			p.index = (cell)g_leftover[g_pri];
+		} else { // something else ran in between: look for it on the script's stack, and only believe it if there is just one
+			Trace found;
+			int count = 0;
+			for (cell frm = r.stk - 4; frm > amx->hea && count < 2; frm -= 4)
+				if (fits(frm)) { count++; found.swap(p.trace); }
+			p.complete = count == 1;
+			p.trace.swap(found);
+		}
+		if (!p.complete) p.trace.assign(1, { address, 0 });
+	} else if (isMemory(amx, left)) { // the interpreter doesn't say where, but the function is known
+		Trace trace;
+		if (follow(r, 0, left, trace)) {
+			const cell back = memory(amx, left + 4);
+			const ucell start = isStub(amx, back) ? r.cip : back ? target(amx, back) : r.index >= AMX_EXEC_MAIN ? publicAddress(amx, r.index) : 0;
+			trace[0].address = start;
+			p.trace.swap(trace);
+			p.complete = true;
+			if (error == AMX_ERR_DIVIDE) { // often there is only one division it can be
+				std::map<int, ucell> lines;
+				instructions(amx->base + header(amx)->cod, g_opcodes, start, functionEnd(s, start), [&](ucell at, int op) {
+					if (op == SDIV || op == SDIV_ALT || op == UDIV || op == UDIV_ALT) lines[lineAt(s, at)] = at;
+				});
+				if (lines.size() == 1) { p.trace[0].address = lines.begin()->second; p.exact = true; }
+			}
+		}
+	}
+	return p;
+}
+
+static const char *explain(int error) {
+	switch (error) {
+	case AMX_ERR_EXIT: return "the script stopped itself";
+	case AMX_ERR_ASSERT: return "an assertion failed";
+	case AMX_ERR_STACKERR: return "out of stack memory (a function that keeps calling itself, or arrays too large for #pragma dynamic)";
+	case AMX_ERR_BOUNDS: return "array index out of bounds";
+	case AMX_ERR_MEMACCESS: return "invalid memory access";
+	case AMX_ERR_INVINSTR: return "invalid instruction";
+	case AMX_ERR_STACKLOW: return "stack underflow";
+	case AMX_ERR_HEAPLOW: return "heap underflow";
+	case AMX_ERR_CALLBACK: return "the script can't call natives";
+	case AMX_ERR_NATIVE: return "a native function failed";
+	case AMX_ERR_DIVIDE: return "division by zero";
+	case AMX_ERR_INVSTATE: return "function not available in the current state";
+	case AMX_ERR_NOTFOUND: return "the script uses natives that no plugin or component provides";
+	case AMX_ERR_INDEX: return "no such callback";
+	default: { static char text[32]; snprintf(text, sizeof text, "error %d", error); return text; }
+	}
+}
+
+typedef std::vector<std::string> Lines;
+// One line per function, as it is now: the script's stack can be overwritten before it is printed. Empty without debug
+// information, addresses would not help anybody.
+static Lines describe(Script &s, const Trace &trace, bool exact) {
+	const size_t SHOWN = 12; // at each end
+	Lines lines;
+	if (s.debug.empty()) return lines;
+	for (size_t i = 0; i < trace.size(); i++) {
+		if (trace.size() > SHOWN * 2 && i == SHOWN) {
+			i = trace.size() - SHOWN;
+			lines.push_back("... " + std::to_string(i - SHOWN) + " more ...");
+		}
+		const Frame &f = trace[i];
+		const ucell start = functionAt(s, f.address);
+		const char *name = nullptr;
+		for (const DebugSymbol *v : s.symbols) if (v->ident == FUNCTION && v->start <= f.address && v->end > f.address) name = v->name;
+		std::string line = name ? name : "a function";
+		if (f.frm) line += " (" + values(s, start, f.address, f.frm, true) + ")";
+		const std::string place = !i && !exact ? placeIn(s, start) : placeAt(s, f.address);
+		if (!place.empty()) line += " at " + place;
+		const std::string locals = !i && exact && f.frm ? values(s, start, f.address, f.frm, false) : "";
+		if (!locals.empty()) line += "\n     " + locals;
+		lines.push_back(line);
+	}
+	return lines;
+}
+static int print(const Lines &lines, int number) {
+	for (const std::string &line : lines) {
+		if (line[0] == '.') { logLine("  %s", line.c_str()); continue; }
+		const size_t end = line.find('\n');
+		logLine("  #%d %s", number++, line.substr(0, end).c_str());
+		if (end != std::string::npos) logLine("%s", line.c_str() + end + 1);
+	}
+	return number;
+}
+
+// Everything that waits for this callback: natives such as CallLocalFunction, and the functions that called those.
+static void printOuter(const Running &inner, int number) {
+	std::map<AMX *, std::pair<cell, cell>> state; // where each script is: as it was when the last callback in it started
+	state[inner.amx] = { inner.cip, inner.frm };
+	for (const Running *r = inner.outer; r; r = r->outer) {
+		Script *s = find(r->amx);
+		if (!s) return;
+		auto now = state.insert({ r->amx, r->place() }).first->second;
+		Trace trace;
+		const std::string native = nativeBefore(*s, now.first);
+		const bool good = now.first && follow(*r, now.first - 4, now.second, trace);
+		if (!isStub(r->amx, memory(r->amx, r->stk))) {
+			logLine("  Called by %s%s%s in %s", native.c_str(), native.empty() ? "" : ", from ", callback(r->amx, r->index).c_str(), nameOf(*s).c_str());
+			if (good) number = print(describe(*s, trace, true), number);
+		}
+		state[r->amx] = { r->cip, r->frm };
+	}
+}
+
+// An error in a Pawn function that was called by compiled code. It is printed when it reaches the callback.
+static struct { AMX *amx; std::string details; Lines lines; } g_inner;
+
+NOINLINE static void report(Running &r, int error) {
+	Script *s = find(r.amx);
+	if (!s || r.index < AMX_EXEC_CONT) return; // some libraries use such numbers for their own calls
+	const Problem p = examine(*s, r, error);
+	Lines lines = describe(*s, p.trace, p.exact);
+	std::string details;
+	if (error == AMX_ERR_BOUNDS && p.exact) {
+		const int last = (int)code(r.amx, p.cip - 4);
+		if (code(r.amx, p.cip - 8) == g_opcodes[BOUNDS]) details = (p.hasIndex ? "Index " + std::to_string(p.index) + ", but the" : std::string("The")) +
+			" array has " + std::to_string(last + 1) + " elements (0 to " + std::to_string(last) + ")";
+	}
+	if (error == AMX_ERR_NATIVE && p.exact) {
+		details = nativeBefore(*s, p.cip);
+		if (!details.empty()) details = "Native: " + details;
+	}
+	if (g_inner.amx == r.amx) { // the same error, now in the compiled function that called it
+		lines.insert(lines.begin(), g_inner.lines.begin(), g_inner.lines.end());
+		details = g_inner.details;
+	}
+	g_inner = {};
+	if (r.index == AMX_EXEC_CONT && isMemory(r.amx, r.stk) && isStub(r.amx, memory(r.amx, r.stk))) {
+		g_inner = { r.amx, details, lines };
+		return;
+	}
+	logLine("Error in %s: %s", nameOf(*s).c_str(), explain(error));
+	if (!details.empty()) logLine("  %s", details.c_str());
+	logLine("  Callback: %s", callback(r.amx, r.index).c_str());
+	const int number = print(lines, 0);
+	if (r.outer) printOuter(r, number);
+}
+
+static int execHook(AMX *amx, cell *result, int index) {
+	if (UNLIKELY(thisThread() != g_thread || (amx->flags & AMX_FLAG_BROWSE))) return g_exec(amx, result, index);
+	Running r = { amx, index, amx->stk, amx->cip, amx->frm, g_running };
+	if (g_running && g_running->amx == amx) { // a second callback from the same native
+		const auto place = g_running->place();
+		r.cip = place.first; r.frm = place.second;
+	}
+	g_running = &r;
+	const int error = run(amx, result, index);
+	if (UNLIKELY(fails(error))) report(r, error);
+	g_running = r.outer;
+	for (Running *o = r.outer; o; o = o->outer) {
+		if (o->amx != amx) continue;
+		o->endCip = amx->cip; o->endFrm = amx->frm;
+		o->beforeCip = r.cip; o->beforeFrm = r.frm;
+		break;
+	}
+	return error;
+}
+
+// ---- Setting up ----
+
+static bool makeWritable(void *address) {
+#ifdef _WIN32
+	DWORD old;
+	return VirtualProtect(address, 16, PAGE_EXECUTE_READWRITE, &old) != 0;
+#else
+	return !mprotect((void *)((size_t)address & ~(size_t)4095), 8192, PROT_READ | PROT_WRITE | PROT_EXEC);
+#endif
+}
+// Sends every call of the function to the hook. Returns the way to call the original, or null if its start looks unfamiliar.
+static void *hook(unsigned char *function, void *to) {
+	static unsigned char *memory;
+	size_t length = 0;
+	while (length < 5) {
+		const unsigned char *c = function + length;
+		if (c[0] >= 0x50 && c[0] <= 0x57) length += 1;                                      // push register
+		else if ((c[0] == 0x89 || c[0] == 0x8B) && c[1] >= 0xC0) length += 2;               // mov register, register
+		else if (c[0] == 0x83 && c[1] >= 0xC0) length += 3;                                 // sub esp, small number
+		else if (c[0] == 0x81 && c[1] >= 0xC0) length += 6;                                 // sub esp, number
+		else return nullptr;
+	}
+#ifdef _WIN32
+	memory = (unsigned char *)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+	if (!memory) return nullptr;
+#else
+	memory = (unsigned char *)mmap(nullptr, 64, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (memory == MAP_FAILED) return nullptr;
+#endif
+	if (!makeWritable(function)) return nullptr;
+	auto jump = [](unsigned char *from, void *target) {
+		const int distance = (int)((unsigned char *)target - (from + 5));
+		from[0] = 0xE9;
+		memcpy(from + 1, &distance, 4);
+	};
+	memcpy(memory, function, length);
+	jump(memory + length, function + length);
+	jump(function, to);
+	return memory;
+}
+
+static int AMXAPI noNatives(AMX *, cell, cell *, const cell *) { return AMX_ERR_NATIVE; }
+// Runs "proc; push.c 0; const.pri X; bounds 1" with known values and looks where the interpreter left them.
+static void calibrate() {
+	struct { AMX_HEADER h; cell code[10]; cell stack[64]; } program;
+	std::vector<int> pri, frm;
+	for (int round = 0; round < 3; round++) {
+		memset(&program, 0, sizeof program);
+		AMX_HEADER &h = program.h;
+		h.size = h.stp = sizeof program;
+		h.magic = AMX_MAGIC;
+		h.defsize = sizeof(AMX_FUNCSTUBNT);
+		h.cod = h.publics = h.natives = h.libraries = h.pubvars = h.tags = h.nametable = sizeof h;
+		h.dat = h.hea = sizeof h + sizeof program.code;
+		h.cip = 8;
+		const cell value = 0x5A17C001 + round * 0x01010100;
+		const cell code[] = { (cell)g_opcodes[HALT], 0, (cell)g_opcodes[PROC], (cell)g_opcodes[PUSH_C], 0, (cell)g_opcodes[CONST_PRI], value, (cell)g_opcodes[BOUNDS], 1, 0 };
+		memcpy(program.code, code, sizeof code);
+		AMX amx;
+		memset(&amx, 0, sizeof amx);
+		amx.base = (unsigned char *)&program;
+		amx.callback = noNatives;
+		amx.flags = AMX_FLAG_RELOC | AMX_FLAG_NTVREG;
+		amx.stp = sizeof program.stack - 4;
+		amx.stk = amx.stp - 20 - round * 8;
+		cell result;
+		memset(g_leftover, 0, sizeof g_leftover);
+		if (run(&amx, &result, AMX_EXEC_MAIN) != AMX_ERR_BOUNDS) return;
+		auto keep = [&](std::vector<int> &places, ucell wanted) {
+			std::vector<int> now;
+			for (int i = 0; i < LEFTOVER; i++)
+				if (g_leftover[i] == wanted && (!round || std::count(places.begin(), places.end(), i))) now.push_back(i);
+			places = now;
+		};
+		keep(pri, value);
+		keep(frm, amx.stk - 12);
+	}
+	if (pri.empty() || frm.empty()) return;
+	g_pri = pri[0];
+	g_frm = frm[0];
+}
+
+// ---- Crashes ----
+
+static void crashed(const std::string &reason, void *address) {
+	const std::string module = moduleAt(address);
+	Running *r = thisThread() == g_thread ? g_running : nullptr;
+	Script *s = r ? find(r->amx) : nullptr;
+	if (!s) {
+		logLine("The server crashed: %s, %s", reason.c_str(), thisThread() == g_thread ? "while no script was running" : "outside the main thread");
+	} else {
+		logLine("The server crashed while %s was running: %s", nameOf(*s).c_str(), reason.c_str());
+		const cell cip = r->place().first, frm = r->place().second;
+		const std::string native = nativeBefore(*s, cip);
+		if (!native.empty()) logLine("  Last native called: %s", native.c_str());
+		logLine("  Callback: %s", callback(r->amx, r->index).c_str());
+		Trace trace;
+		int number = 0;
+		if (isCode(r->amx, cip) && follow(*r, cip - 4, frm, trace)) number = print(describe(*s, trace, true), 0);
+		if (r->outer) printOuter(*r, number);
+	}
+	logLine("  Crashed in: %s", module.empty() ? "unknown code" : fileName(module).c_str());
+}
+
+#ifdef _WIN32
+static LPTOP_LEVEL_EXCEPTION_FILTER g_before;
+static LONG WINAPI onCrash(EXCEPTION_POINTERS *e) {
+	static bool again;
+	if (!again) {
+		again = true;
+		char reason[64];
+		const DWORD kind = e->ExceptionRecord->ExceptionCode;
+		if (kind == EXCEPTION_ACCESS_VIOLATION) strcpy(reason, "invalid memory access");
+		else if (kind == EXCEPTION_STACK_OVERFLOW) strcpy(reason, "stack overflow");
+		else snprintf(reason, sizeof reason, "exception 0x%08lX", kind);
+		crashed(reason, e->ExceptionRecord->ExceptionAddress);
+	}
+	return g_before ? g_before(e) : EXCEPTION_CONTINUE_SEARCH;
+}
+static void watchCrashes() { g_before = SetUnhandledExceptionFilter(onCrash); }
+#else
+static const int SIGNALS[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT };
+static struct sigaction g_before[5];
+static void onCrash(int number, siginfo_t *, void *context) {
+	// Printing can hang if the server crashed in the middle of printing or of using memory. Then end it after a while.
+	signal(SIGALRM, SIG_DFL);
+	alarm(10);
+	void *address = (void *)((ucontext_t *)context)->uc_mcontext.gregs[REG_EIP];
+	crashed(number == SIGABRT ? "it stopped itself (abort)" : number == SIGFPE ? "invalid calculation" : number == SIGILL ? "invalid instruction" : "invalid memory access", address);
+	void *stack[48];
+	const int count = backtrace(stack, 48);
+	int from = 0;
+	for (int i = 0; i < count; i++) if (stack[i] == address) from = i; // before that is only this handler
+	for (int i = from; i < count && i < from + 16; i++) {
+		uintptr_t offset = 0;
+		std::string symbol, module = moduleAt(stack[i], &offset, &symbol);
+		logLine("    %s+0x%x %s", module.empty() ? "?" : fileName(module).c_str(), (unsigned)offset, symbol.c_str());
+	}
+	alarm(0);
+	for (int i = 0; i < 5; i++) sigaction(SIGNALS[i], &g_before[i], nullptr); // the crash happens again, now without us
+}
+static void watchCrashes() {
+	static char stack[256 * 1024]; // the normal one can be full
+	stack_t other = {};
+	other.ss_sp = stack;
+	other.ss_size = sizeof stack;
+	sigaltstack(&other, nullptr);
+	void *load[1];
+	backtrace(load, 1); // loads what it needs, which it can't do safely later
+	struct sigaction action = {};
+	action.sa_sigaction = onCrash;
+	action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
+	for (int i = 0; i < 5; i++) sigaction(SIGNALS[i], &action, &g_before[i]);
+}
+#endif
+
+struct CrashDetect final : IComponent, PawnEventHandler {
+	PROVIDE_UID(0x5B1D9E64C2A7F083);
+	bool active = false;
+
+	StringView componentName() const override { return "Script error and crash reports"; }
+	SemanticVersion componentVersion() const override { return SemanticVersion(0, 1, 0, 0); }
+	void onLoad(ICore *core) override { g_core = core; }
+
+	bool otherCrashdetect() { // it needs to be the first in amx_Exec, and prints the same errors
+		IConfig &config = g_core->getConfig();
+		std::vector<StringView> plugins(config.getStringsCount("pawn.legacy_plugins"));
+		config.getStrings("pawn.legacy_plugins", Span<StringView>(plugins.data(), plugins.size()));
+		for (StringView plugin : plugins) if (!fileName(std::string(plugin.data(), plugin.size())).compare(0, 11, "crashdetect")) return true;
+		return false;
+	}
+	void onInit(IComponentList *components) override {
+		const bool *wanted = g_core->getConfig().getBool("pawn2native.crash_reports");
+		if (wanted && !*wanted) return;
+		g_pawn = components->queryComponent<IPawnComponent>();
+		if (!g_pawn) return;
+		if (otherCrashdetect()) return logLine("The crashdetect plugin is installed too, so it does the reports. Remove it from legacy_plugins in config.json to use this one");
+		unsigned char *exec = (unsigned char *)g_pawn->getAmxFunctions()[7]; // amx_Exec
+		AMX amx;
+		memset(&amx, 0, sizeof amx);
+		amx.flags = AMX_FLAG_BROWSE;
+		cell table = 0;
+		((ExecFn)exec)(&amx, &table, 0); // answers with its opcode table, if it has one
+		for (int i = 0; i < OPCODES; i++) g_opcodes[i] = table ? ((ucell *)table)[i] : i;
+		g_thread = thisThread();
+		// Before the plugins load, so that the ones that hook it as well end up in front of this one.
+		g_exec = (ExecFn)hook(exec, (void *)execHook);
+		if (!g_exec) return logLine("Can't work with this server version");
+		calibrate();
+		watchCrashes();
+		g_pawn->getEventDispatcher().addEventHandler(this);
+		active = true;
+	}
+	void onAmxLoad(IPawnScript &script) override {
+		Script *s = new Script;
+		s->amx = script.GetAMX();
+		readCode(*s, s->amx->base + header(s->amx)->cod, g_opcodes);
+		identify(*s);
+		g_scripts.push_back(s);
+	}
+	void onAmxUnload(IPawnScript &script) override {
+		if (Script *s = find(script.GetAMX())) {
+			g_scripts.erase(std::find(g_scripts.begin(), g_scripts.end(), s));
+			delete s;
+		}
+	}
+	void onFree(IComponent *component) override { if (component == g_pawn) { g_pawn = nullptr; active = false; } }
+	void free() override { if (active) g_pawn->getEventDispatcher().removeEventHandler(this); }
+	void reset() override {}
+};
+COMPONENT_ENTRY_POINT() {
+	static CrashDetect *component = new CrashDetect;
+	return component;
+}
