@@ -1,5 +1,5 @@
 #!/bin/bash
-# Legacy plugins with a compiled script: pp_foreach, return values with pp_hooks, the streamer, and a crash inside a native
+# Legacy plugins with a compiled script: pp_foreach, PawnPlus threads, return values with pp_hooks, the streamer, and a crash inside a native
 # with crashdetect. Every script runs as Pawn and compiled on isolated servers (127.0.0.1), and the output has to be the same.
 # Usage: SERVER=folder [INCLUDES=folder] [PLUGINS=folder] ./run-legacy.sh [work folder]
 # The server needs crashdetect, PawnPlus and streamer in plugins. Their includes, pp_foreach, pp_hooks and pp_unique
@@ -10,7 +10,7 @@ PL="$(realpath "${PLUGINS:-$S/plugins}")"
 I="$(realpath "${INCLUDES:-$S/qawno/include}")"
 cd "$(dirname "$0")"
 O="$(realpath "${1:-$(mktemp -d)}")"; PORT=17800
-SCRIPTS="foreach returns pauses streamer crash"
+SCRIPTS="foreach returns pauses threads streamer crash"
 grep -q PPHooks_HookFunctions "$I/pp_hooks.inc" && SCRIPTS="$SCRIPTS hooks function-hooks"
 
 server() { # folder, script, plugins, last line, output file, port
@@ -77,6 +77,7 @@ start foreach '"crashdetect","PawnPlus"' foreach-crashdetect
 start returns '"PawnPlus"' returns
 start returns '"crashdetect","PawnPlus"' returns-crashdetect
 start pauses '"PawnPlus"' pauses
+start threads '"PawnPlus"' threads
 start streamer '"streamer"' streamer
 start streamer '"crashdetect","PawnPlus","streamer"' streamer-all
 for c in 1 2 3 4; do start crash '"crashdetect","crash-plugin"' crash-$c $c; done

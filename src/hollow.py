@@ -35,12 +35,12 @@ def main():
     amx = Amx(src)
     if rewrites_itself(amx):
         sys.exit("--embed does not work with YSI: it reads and rewrites the Pawn code while the script starts. Build without it")
-    ins, funcs, _, _, _, size, calls, reason, reach = analyse(amx)
+    ins, funcs, _, _, _, size, calls, reason, reach, threads = analyse(amx)
     keep = set(reason)
     names = {a: n for n, a in amx.publics}
     print("left interpreted by the component:", len(keep), sorted(names.get(k, hex(k)) for k in keep))
     keep |= {f for f, body in funcs if moves_heap(body) and f not in names and f != amx.main}
-    keep |= reach  # they continue in Pawn after a pause
+    keep |= reach | threads  # they continue in Pawn after a pause, or run as Pawn on a PawnPlus thread
     first = {}
     for a, n, _ in ins:
         first.setdefault(n, a)

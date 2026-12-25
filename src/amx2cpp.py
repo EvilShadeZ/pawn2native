@@ -371,6 +371,46 @@ def stub_place(ins, funcs, size, reason, need=4, after=0):
     return fallback
 
 
+def on_thread(amx, funcs, tables, stubs):
+    """The functions that can be called between thread_detach and thread_attach. There PawnPlus replaces the callback of the
+    script, which a redirect to compiled code needs, so these keep their original code. Compiled code calls the compiled ones."""
+    called, leaves = set(), set()  # by code on a thread; can return without thread_attach
+    before = None
+    index = {f: {a: i for i, (a, _, _) in enumerate(body)} for f, body in funcs}
+    uses = {f for f, body in funcs if any(name in ("sysreq.c", "sysreq.n") and amx.natives[args[0]][0] == "thread_detach"
+                                          for _, name, args in body)}
+    while uses and before != (len(called), len(leaves)):
+        before = len(called), len(leaves)
+        for f in called & set(stubs):
+            called.update(stubs[f][1][1::2])
+        for f, body in funcs:
+            if f not in called and f not in uses and not any(name == "call" and args[0] in leaves for _, name, args in body):
+                continue
+            todo, seen = [(0, f in called)], set()
+            while todo:
+                state = i, thread = todo.pop()
+                if state in seen or i >= len(body):
+                    continue
+                seen.add(state)
+                _, name, args = body[i]
+                if name in ("sysreq.c", "sysreq.n"):
+                    native = amx.natives[args[0]][0]
+                    thread = native == "thread_detach" or thread and native != "thread_attach"
+                elif name == "call":
+                    if thread:
+                        called.add(args[0])
+                    thread |= args[0] in leaves
+                elif name == "retn":
+                    if thread and f not in called:
+                        leaves.add(f)
+                    continue
+                to = tables[args[0]][1::2] if name == "switch" else args[:1] if name == "jump" or name in COND else []
+                todo += [(index[f][t], thread) for t in to if t in index[f]]
+                if name not in ("jump", "switch", "halt"):
+                    todo.append((i + 1, thread))
+    return called & ({f for f, _ in funcs} | set(stubs))
+
+
 def analyse(amx):
     """Split the script into functions and decide which have to stay interpreted."""
     ins = list(decode(amx.code))
@@ -441,6 +481,7 @@ def analyse(amx):
         more = {f for f, cs in calls.items() if f not in reach and cs & reach}
         reach |= more
         grew = bool(more)
+    threads = on_thread(amx, funcs, tables, stubs)
     room = redirect_size(ins)
     for f, body in funcs:
         if f in reach and f not in reason and size[f] >= room and \
@@ -448,10 +489,10 @@ def analyse(amx):
             reason[f] = "can't continue after a pause"
     # A pause can't go through compiled code that waits for a function in Pawn, so the callers of those stay too.
     pausing = {f for f in reason if f in reach} | {f for f, body in funcs if any(name == "halt" and args[0] == 0 for _, name, args in body)}
-    back = stub_place(ins, funcs, size, reason.keys() | reach)
+    back = stub_place(ins, funcs, size, reason.keys() | reach | threads)
     if not back:
         pausing |= set(reason)
-    if not back or not stub_place(ins, funcs, size, reason.keys() | reach, -4, back[1]):
+    if not back or not stub_place(ins, funcs, size, reason.keys() | reach | threads, -4, back[1]):
         for f, body in funcs:
             if any(name == "halt" and args[0] == 12 for _, name, args in body):
                 reason.setdefault(f, "sleep")
@@ -465,7 +506,7 @@ def analyse(amx):
                 pausing.add(f)
                 reason.setdefault(f, f"calls {hit:#x}")
                 grew = True
-    return ins, funcs, tables, stubs, starts, size, calls, reason, reach
+    return ins, funcs, tables, stubs, starts, size, calls, reason, reach, threads
 
 
 def main():
@@ -477,7 +518,7 @@ def main():
     windows = "--windows" in sys.argv
     plugin = "--plugin" in sys.argv  # leaves out the script's data, which only tests/host.cpp needs
     amx = Amx(src)
-    ins, funcs, tables, stubs, starts, size, calls, reason, reach = analyse(amx)
+    ins, funcs, tables, stubs, starts, size, calls, reason, reach, threads = analyse(amx)
     out = ['#include "runtime.h"']
     w = out.append
     h = data_hash(amx.data)
@@ -488,8 +529,8 @@ def main():
     if not plugin:
         w("static const ucell DATA[] = {" + ",".join(f"{v}u" for v in amx.data) + "};")
     w("NativeDef NATIVES[] = {" + "".join(f'{{"{n}",0}},' for n, _ in amx.natives) + "{0,0}};\n#endif")
-    back = stub_place(ins, funcs, size, reason.keys() | reach) or (0, 0)
-    failed = stub_place(ins, funcs, size, reason.keys() | reach, -4, back[1]) or (0, 0)
+    back = stub_place(ins, funcs, size, reason.keys() | reach | threads) or (0, 0)
+    failed = stub_place(ins, funcs, size, reason.keys() | reach | threads, -4, back[1]) or (0, 0)
     w(f"const Image IMG = {{DATA, {len(amx.data) * 4}u, {amx.heap_start}u, {amx.stack_top}u, "
       f"{len(amx.code) * 4}u, {h}u, {first.get('proc', 0)}u, {first.get('sysreq.c', first.get('sysreq.n', 0))}u, "
       f"{first.get('retn', 0)}u, {0 if 'sysreq.c' in first else 1}u, "
@@ -605,7 +646,7 @@ def main():
     ends = {f: boundary(body, f + size[f], f + room) for f, body in funcs}
     names = {a: n for n, a in amx.publics}
     names.setdefault(amx.main, "main")
-    pawn_only = set(reason) | {f for f, body in funcs if moves_heap(body) and f not in names}
+    pawn_only = set(reason) | threads | {f for f, body in funcs if moves_heap(body) and f not in names}
     w("const PublicDef ENTRIES[] = {" + "".join(
         f'{{"{names.get(a) or f"function {a:#x}"}",{0 if a in pawn_only or size[a] < room else f"f{a:x}"},{a}u,{int(a in names)},{ends.get(a, a + room)}u}},'
         for a in sorted(starts)) + "};")
@@ -625,6 +666,8 @@ def main():
           f"data {len(amx.data) * 4} bytes, {len(amx.natives)} natives, {len(amx.publics)} publics")
     direct = {f"{f:#x} {names.get(f, '')}".strip(): r for f, r in reason.items() if not r.startswith("calls")}
     print(f"left interpreted: {len(reason)} functions" + (f", because of {direct}" if direct else ""))
+    if threads - set(reason):
+        print(f"Pawn code runs these as Pawn too, a PawnPlus thread can call them: {len(threads - set(reason))} functions")
 
 
 if __name__ == "__main__":
