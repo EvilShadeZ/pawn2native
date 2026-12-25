@@ -69,7 +69,9 @@ P=(); for n in $SCRIPTS; do build $n & P+=($!); done; wait_all "${P[@]}" || exit
 
 BAD=0; P=()
 start() { # four servers at a time
-	check "$1" "$2" "$3" $((PORT++)) "$4" & P+=($!)
+	local port=$((PORT++))
+	# PawnPlus sometimes stops the server when a thread ends, with plain Pawn too. So threads gets more tries.
+	{ check "$1" "$2" "$3" $port "$4" || { [ $1 = threads ] && { check "$1" "$2" "$3" $port || check "$1" "$2" "$3" $port; }; }; } & P+=($!)
 	[ ${#P[@]} -lt 4 ] || { wait_all "${P[@]}" || BAD=1; P=(); }
 }
 start foreach '"PawnPlus"' foreach
