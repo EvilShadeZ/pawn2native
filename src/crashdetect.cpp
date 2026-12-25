@@ -50,7 +50,7 @@
 
 enum { STUB_RETURN = 0x7F000000 }; // from plugin.cpp: where a Pawn function goes back to compiled code
 enum { HOLLOW = 26 };              // from hollow.py: "halt 26" stands where --embed left out the Pawn code
-enum { CONST_PRI = 11, PUSH_C = 39, PROC = 46, CALL = 49, SDIV = 73, SDIV_ALT = 74, UDIV = 76, UDIV_ALT = 77, HALT = 120, BOUNDS = 121,
+enum { CONST_PRI = 11, PUSH_C = 39, PROC_ = 46, CALL = 49, SDIV = 73, SDIV_ALT = 74, UDIV = 76, UDIV_ALT = 77, HALT = 120, BOUNDS = 121,
 	SYSREQ_C = 123, CASETBL = 130, SYSREQ_N = 135, OPCODES = 158 };
 // Operands per opcode, from amx.h. casetbl is as long as its first operand says.
 static const char OPERANDS[OPCODES + 1] =
@@ -172,7 +172,7 @@ static void readCode(Script &s, const unsigned char *code, const ucell *opcodes)
 	s.functions.clear();
 	s.natives.clear();
 	instructions(code, opcodes, 0, size, [&](ucell at, int op) {
-		if (op == PROC) s.functions.push_back(at);
+		if (op == PROC_) s.functions.push_back(at);
 		if (op == SYSREQ_C && at + 8 <= size) s.natives.push_back({ at + 8, *(const int *)(code + at + 4) });
 		if (op == SYSREQ_N && at + 12 <= size) s.natives.push_back({ at + 12, *(const int *)(code + at + 4) });
 	});
@@ -510,7 +510,7 @@ static Problem examine(Script &s, const Running &r, int error) {
 			ucell to = start;
 			if (isCode(amx, back) && code(amx, back - 8) == g_opcodes[CALL]) to = target(amx, back);
 			else if (!back && r.index >= AMX_EXEC_MAIN) to = publicAddress(amx, r.index);
-			if (to != start && code(amx, to) == g_opcodes[PROC]) return false; // else it picks a version for the current state
+			if (to != start && code(amx, to) == g_opcodes[PROC_]) return false; // else it picks a version for the current state
 			p.trace.swap(trace);
 			return true;
 		};
@@ -789,7 +789,7 @@ static void calibrate(ExecFn run, int &priPlace, int &frmPlace) {
 		h.dat = h.hea = sizeof h + sizeof program.code;
 		h.cip = 8;
 		const cell value = 0x5A17C001 + round * 0x01010100;
-		const cell code[] = { (cell)g_opcodes[HALT], 0, (cell)g_opcodes[PROC], (cell)g_opcodes[PUSH_C], 0, (cell)g_opcodes[CONST_PRI], value, (cell)g_opcodes[BOUNDS], 1, 0 };
+		const cell code[] = { (cell)g_opcodes[HALT], 0, (cell)g_opcodes[PROC_], (cell)g_opcodes[PUSH_C], 0, (cell)g_opcodes[CONST_PRI], value, (cell)g_opcodes[BOUNDS], 1, 0 };
 		memcpy(program.code, code, sizeof code);
 		AMX amx;
 		memset(&amx, 0, sizeof amx);
