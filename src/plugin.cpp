@@ -576,11 +576,12 @@ static inline __attribute__((always_inline)) int start(AMX *amx, int *result, in
 	const ucell addr = *(const ucell *)entry;
 	if (addr > IMG.code_size - 12) return DIRECT_NO;
 	const ucell *c = (const ucell *)(g_code + addr);
-	const bool marked = c[1] == g_sysreq && c[2] - MAGIC < (ucell)ENTRY_COUNT;
-	const int number = marked ? (int)(c[2] - MAGIC) : entry_at(addr);
-	const PublicDef &f = ENTRIES[number];
-	const PublicFn fn = marked ? f.fn : CHANGED[number] ? nullptr : UNMARKED[number];
 	if (c[0] != g_proc) return DIRECT_NO;
+	int number = (int)(c[2] - MAGIC);
+	PublicFn fn;
+	if (__builtin_expect(c[1] == g_sysreq && (ucell)number < (ucell)ENTRY_COUNT, 1)) fn = ENTRIES[number].fn;
+	else if (CHANGED[number = entry_at(addr)] || !(fn = UNMARKED[number])) return DIRECT_NO;
+	const PublicDef &f = ENTRIES[number];
 	const cell stk = amx->stk, hea = amx->hea, bytes = amx->paramcount * 4;
 	if (on_thread && g_interrupt && !PURE[number]) return DIRECT_NO;
 	if (!fn || f.addr != addr || stk > amx->stp || hea < amx->hlw || hea + 128 > stk) return DIRECT_NO; // it reports that
@@ -595,30 +596,32 @@ static inline __attribute__((always_inline)) int start(AMX *amx, int *result, in
 	if (__builtin_expect(err, 0)) return stopped(amx, err, f.name, base, stk + bytes, hea);
 	return finished(amx, result, value, 0, 0, stk + bytes, hea);
 }
+// The rare cases of pawn2native_direct. Not in there, because that would make every callback slower.
+static __attribute__((noinline)) int switched(AMX *amx, int *result, int index, ServerExec exec) {
+	Switched other(amx);
+	int answer = DIRECT_NO;
+	if (amx != g_script || amx->callback == callback) answer = index < 0 ? resume(amx, result) : start(amx, result, index, false);
+	return answer >= 0 ? answer : exec(amx, result, answer == DIRECT_CONTINUE ? -2 : index);
+}
+static __attribute__((noinline)) int in_thread(AMX *amx, int *result, int index) {
+	if (!thread_allowed(amx, index)) return DIRECT_NO;
+	OnThread thread(amx);
+	const int answer = index < 0 ? resume(amx, result) : start(amx, result, index, true);
+	if (index < 0) g_paused_at = amx->cip;
+	return answer;
+}
 extern "C" EXPORT int pawn2native_direct(void *script, int *result, int index, ServerExec exec) {
 	AMX *amx = (AMX *)script;
-	if (__builtin_expect(amx != SHELL, 0)) {
-		if (!SHELL || g_starting || this_thread() != g_thread || (amx != g_script && (index != -2 || !is_copy(amx) || !PURE[entry_at(amx->cip)]))) return DIRECT_NO;
-		Switched other(amx);
-		const int answer = amx != g_script ? resume(amx, result) : pawn2native_direct(script, result, index, exec);
-		return answer >= 0 ? answer : exec(amx, result, answer == DIRECT_CONTINUE ? -2 : index);
+	const bool other = amx != SHELL;
+	if (__builtin_expect(other, 0)) { // another script, a copy of this one, or this one while a copy runs
+		if (!SHELL || this_thread() != g_thread || (amx != g_script && (index != -2 || !is_copy(amx) || !PURE[entry_at(amx->cip)]))) return DIRECT_NO;
 	}
 	g_hooked = true;
 	if (g_starting || (amx->flags & 0xD000) != 0x9000 || index == -1) return DIRECT_NO; // relocated, natives registered, not "browse"
 	if (index < 0 && ENTRIES[entry_at(amx->cip)].addr == (ucell)amx->cip) return DIRECT_NO; // a Pawn function called by compiled code, see interpret()
-	if (__builtin_expect(this_thread() != g_thread, 0)) {
-		if (!thread_allowed(amx, index)) return DIRECT_NO;
-		OnThread thread(amx);
-		const int answer = index < 0 ? resume(amx, result) : start(amx, result, index, true);
-		if (index < 0) g_paused_at = amx->cip;
-		return answer;
-	}
+	if (__builtin_expect(this_thread() != g_thread, 0)) return in_thread(amx, result, index);
+	if (__builtin_expect(other || g_busy, 0)) return switched(amx, result, index, exec);
 	if (amx->callback != callback) return DIRECT_NO;
-	if (__builtin_expect(g_busy != 0, 0)) {
-		Switched frozen(amx);
-		const int answer = index < 0 ? resume(amx, result) : start(amx, result, index, false);
-		return answer >= 0 ? answer : exec(amx, result, answer == DIRECT_CONTINUE ? -2 : index);
-	}
 	return index < 0 ? resume(amx, result) : start(amx, result, index, false); // AMX_EXEC_CONT is -2
 }
 
