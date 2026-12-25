@@ -29,9 +29,11 @@
 #endif
 #include <windows.h>
 #include <intrin.h>
+#include <malloc.h>
 #define NOINLINE __declspec(noinline)
 #define UNLIKELY(x) (x)
 #else
+#include <alloca.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <execinfo.h>
@@ -464,10 +466,15 @@ template <class Frames> static bool follow(const Running &r, ucell address, cell
 // The registers that the interpreter left on the C stack. Offsets in cells, from the top of the copy.
 enum { LEFTOVER = 96 };
 static ucell g_leftover[LEFTOVER];
-static int g_pri = -1, g_frm = -1;
+// The interpreter can start its variables at a multiple of 16, so the distance to them depends on where the stack is.
+struct Places { int pri[4] = { -1, -1, -1, -1 }, frm[4] = { -1, -1, -1, -1 }; };
+static Places g_places; // where they are in g_leftover, for each of the ways
+static int g_way;       // of what is in g_leftover now
+static int way(volatile ucell *top) { return (uintptr_t)top >> 2 & 3; }
 // Reads below the stack pointer on purpose. Its own frame is far smaller than amx_Exec's, whose variables are at the other end.
 NOINLINE static void copyLeftover(volatile ucell *top) {
 	for (int i = 0; i < LEFTOVER; i++) g_leftover[i] = top[-1 - i];
+	g_way = way(top);
 }
 // All calls of the original go through here, so that the distance to its variables is always the same.
 NOINLINE static int run(AMX *amx, cell *result, int index) {
@@ -494,7 +501,7 @@ static Problem examine(Script &s, const Running &r, int error) {
 	// A failed index check always leaves its own address, but nothing about the function's frame.
 	const bool index = error == AMX_ERR_BOUNDS && amx->error != error && code(amx, amx->cip - 8) == g_opcodes[BOUNDS];
 	const cell cip = p.cip = index ? cell(amx->cip) : r.place().first, frm = r.place().second;
-	const cell left = g_frm < 0 ? 0 : (cell)g_leftover[g_frm];
+	const cell left = g_places.frm[g_way] < 0 ? 0 : (cell)g_leftover[g_places.frm[g_way]];
 	const bool halted = code(amx, cip - 8) == g_opcodes[HALT] && code(amx, cip - 4) == (ucell)error; // also how compiled code reports
 	const bool native = amx->error == error && !nativeBefore(s, cip).empty();
 	if (halted || native) {
@@ -516,7 +523,7 @@ static Problem examine(Script &s, const Running &r, int error) {
 		};
 		if (fits(left)) {
 			p.complete = p.hasIndex = true;
-			p.index = (cell)g_leftover[g_pri];
+			p.index = (cell)g_leftover[g_places.pri[g_way]];
 		} else { // something else ran in between: look for it on the script's stack, and only believe it if there is just one
 			Trace found;
 			int count = 0;
@@ -775,8 +782,7 @@ static void *hook(unsigned char *function, void *to) {
 
 static int AMXAPI noNatives(AMX *, cell, cell *, const cell *) { return AMX_ERR_NATIVE; }
 // Runs "proc; push.c 0; const.pri X; bounds 1" with known values and looks where the interpreter left them.
-static void calibrate(ExecFn run, int &priPlace, int &frmPlace) {
-	priPlace = frmPlace = -1;
+NOINLINE static void measure(ExecFn run, Places &places) {
 	struct { AMX_HEADER h; cell code[10]; cell stack[64]; } program;
 	std::vector<int> pri, frm;
 	for (int round = 0; round < 3; round++) {
@@ -811,8 +817,18 @@ static void calibrate(ExecFn run, int &priPlace, int &frmPlace) {
 		keep(frm, amx.stk - 12);
 	}
 	if (pri.empty() || frm.empty()) return;
-	priPlace = pri[0];
-	frmPlace = frm[0];
+	places.pri[g_way] = pri[0];
+	places.frm[g_way] = frm[0];
+}
+NOINLINE static void measureLower(ExecFn run, Places &places, int cells) { // with the stack this much lower
+	volatile char *space = (volatile char *)alloca(cells * 4);
+	space[0] = 0;
+	measure(run, places);
+	space[0] = 1;
+}
+static void calibrate(ExecFn run, Places &places) {
+	places = Places();
+	for (int cells = 1; cells <= 8; cells++) measureLower(run, places, cells);
 }
 
 // ---- Profile ----
@@ -829,10 +845,10 @@ struct Profiled : Running {
 };
 static std::atomic<Profiled *> g_profiled;
 static ExecFn g_notProfiled; // what g_exec was before
-static int g_livePri = -1, g_liveFrm = -1;
+static Places g_live; // the same for profiledExec()
 static uintptr_t g_stackTop; // of the main thread
 static uintptr_t g_execFrom, g_execTo; // the interpreter
-static struct { uintptr_t from, to; } g_library[2]; // the C library, which scripts and natives both use
+static struct { uintptr_t from, to; } g_library[3]; // the C library, which scripts and natives both use
 
 static bool g_alone = true; // without the crashdetect plugin, which is between this and the interpreter
 static bool g_measuring; // calibrate() is running
@@ -902,7 +918,8 @@ static void look(Sample &sample, uintptr_t eip, uintptr_t esp) {
 		return;
 	}
 	const bool ready = s->ready.load(std::memory_order_acquire);
-	const bool started = g_liveFrm < 0 || esp <= (uintptr_t)(r->top - 1 - g_liveFrm); // the interpreter has its variables
+	const int liveFrm = g_live.frm[way(r->top)];
+	const bool started = liveFrm < 0 || esp <= (uintptr_t)(r->top - 1 - liveFrm); // the interpreter has its variables
 	const bool module = ready && eip >= s->moduleFrom && eip < s->moduleTo;
 	bool library = false;
 	for (auto &l : g_library) library = library || (eip >= l.from && eip < l.to);
@@ -929,8 +946,8 @@ static void look(Sample &sample, uintptr_t eip, uintptr_t esp) {
 	} else if (!interpreter && !module) { // everything else that a script calls is a native
 		sample.kind = Sample::NATIVE;
 		sample.address = r->place().first;
-	} else if (g_liveFrm >= 0) {
-		const cell frm = (cell)r->top[-1 - g_liveFrm];
+	} else if (liveFrm >= 0) {
+		const cell frm = (cell)r->top[-1 - liveFrm];
 		Nowhere nowhere;
 		if (!isMemory(r->amx, frm) || !follow(*r, 0, frm, nowhere)) return;
 		const cell back = memory(r->amx, frm + 4);
@@ -1129,7 +1146,10 @@ static HANDLE g_mainThread;
 static bool prepareSampling() {
 	if (!g_mainThread && !DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_mainThread, 0, FALSE, DUPLICATE_SAME_ACCESS)) return false;
 	g_stackTop = __readfsdword(4);
-	g_execTo = g_execFrom + 8192; // about its size
+	const unsigned char *end = (const unsigned char *)g_execFrom; // there are a few "int3" between two functions
+	while ((uintptr_t)end < g_execFrom + 16384 && (end[0] != 0xCC || end[1] != 0xCC || end[2] != 0xCC)) end++;
+	g_execTo = (uintptr_t)end;
+	moduleRange((void *)g_execFrom, g_library[2].from, g_library[2].to); // has its own copy of the C library
 	int n = 0;
 	for (const char *name : { "ucrtbase.dll", "msvcrt.dll" }) { moduleRange(GetModuleHandleA(name), g_library[n].from, g_library[n].to); n++; }
 	return true;
@@ -1253,7 +1273,7 @@ static void endSampling() {
 	g_profile.stop = true;
 	if (g_profile.thread.joinable()) g_profile.thread.join();
 	g_exec = g_notProfiled;
-	if (g_reports && g_frm >= 0) calibrate(run, g_pri, g_frm);
+	if (g_reports) calibrate(run, g_places);
 }
 static bool startProfile() {
 	Profile &p = g_profile;
@@ -1266,10 +1286,10 @@ static bool startProfile() {
 	g_notProfiled = g_exec;
 	if (g_alone) {
 		g_measuring = true;
-		calibrate(profiledExec, g_livePri, g_liveFrm);
+		calibrate(profiledExec, g_live);
 		g_measuring = false;
 		g_exec = profiledExec;
-		if (g_reports) calibrate(run, g_pri, g_frm); // there is one more function in between now
+		if (g_reports) calibrate(run, g_places); // there is one more function in between now
 	} else g_exec = profiledExec;
 	p.started = true;
 	p.thread = std::thread(profileThread);
@@ -1416,7 +1436,7 @@ struct CrashDetect final : IComponent, PawnEventHandler, ConsoleEventHandler, Co
 			if (!other && !install()) return;
 		} else late = true;
 		if (g_reports) {
-			calibrate(run, g_pri, g_frm);
+			calibrate(run, g_places);
 			watchCrashes();
 		}
 		g_pawn->getEventDispatcher().addEventHandler(this);
