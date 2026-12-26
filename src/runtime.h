@@ -70,6 +70,7 @@ extern AMX SHELL;
 [[noreturn]] __attribute__((regparm(3))) void fail(int code, ucell at, ucell frm);
 [[noreturn]] __attribute__((regparm(3))) void bad_index(ucell at, ucell frm, ucell index);
 Regs interpret(ucell addr, ucell stk); // calls a function that stays in Pawn; its arguments and return address are pushed
+Regs call_address(ucell addr, ucell stk); // calls the function at this address, compiled or not
 ucell flags(); // control register 9
 // How a function can continue in Pawn after a pause, per entry: 0 not at all, 1 if its Pawn code is there, 2 it is meant to.
 extern const unsigned char RESUMES[];

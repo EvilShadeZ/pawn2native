@@ -26,7 +26,8 @@ TESTS = {"test": ("hello from pawn", "before bad index"), "tricks": ("tricks sta
          "rewrite": ("rewrite start", "before bad index"), "server": ("server start", "before bad index"),
          "errors": ("Bounds", "ERRORS done 1"),
          "opcodes": ("opcodes start", "opcodes end"), "changes": ("changes start", "changes end"),
-         "maths": ("maths start", "Native function failed"), "nested": ("nested start", "nested end")}
+         "maths": ("maths start", "Native function failed"), "nested": ("nested start", "nested end"),
+         "address": ("address start", "before bad index"), "address-sleep": ("sleep start", "sleep end")}
 
 
 def build(server, work, target):
@@ -50,6 +51,8 @@ def build(server, work, target):
                 print(out, end="", flush=True)
                 if p.returncode:
                     sys.exit(f"{name}: the build failed")
+                if name.startswith("address") and "left interpreted: 0 functions" not in out:
+                    sys.exit(f"{name}: calls by address stayed in Pawn")
     maths_calls(work)
     other_versions(work, target)
 
