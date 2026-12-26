@@ -167,10 +167,13 @@ static __attribute__((noinline, unused)) ucell text_length(ucell a) {
 	return (at - a) / 4;
 }
 #ifdef _WIN32
-static inline bool only_ascii(ucell a) { for (; M(a); a += 4) if (M(a) > 127) return false; return true; }
+#define SAME_CASE_ONLY if (nocase) return NO_ANSWER // Windows says what is lower case, that can depend on the computer's language
+#else
+#define SAME_CASE_ONLY
 #endif
 static __attribute__((noinline, unused)) ucell text_compare(ucell a, ucell b, ucell nocase, cell most, ucell stk) {
 	if (!is_text(a, stk) || !is_text(b, stk)) return NO_ANSWER;
+	SAME_CASE_ONLY;
 	if (!nocase)
 		for (; most >= 4 && a + 16 <= IMG.stack_top && b + 16 <= IMG.stack_top; a += 16, b += 16, most -= 4) {
 			const Int4 x = text4(a);
@@ -180,9 +183,6 @@ static __attribute__((noinline, unused)) ucell text_compare(ucell a, ucell b, uc
 		ucell x = M(a), y = M(b);
 		if (!x || !y) return x ? 1 : y ? ~0u : 0;
 		if (nocase) {
-#ifdef _WIN32
-			if ((x | y) > 127) return NO_ANSWER; // what is lower case there depends on the computer's language
-#endif
 			x = lower(x); y = lower(y);
 		}
 		if (x != y) return (cell)x < (cell)y ? ~0u : 1;
@@ -191,9 +191,7 @@ static __attribute__((noinline, unused)) ucell text_compare(ucell a, ucell b, uc
 }
 static __attribute__((noinline, unused)) ucell text_find(ucell text, ucell sub, ucell nocase, cell start, ucell stk) {
 	if (!is_text(text, stk) || !is_text(sub, stk)) return NO_ANSWER;
-#ifdef _WIN32
-	if (nocase && !(only_ascii(text) && only_ascii(sub))) return NO_ANSWER;
-#endif
+	SAME_CASE_ONLY;
 	if (start > 0x3fffffff) return NO_ANSWER; // it counts too far there
 	if (!M(sub) || (start > 0 && (ucell)start >= text_length(text))) return ~0u;
 	const ucell first = nocase ? lower(M(sub)) : M(sub), upper = nocase && first - 'a' < 26 ? first - 32 : first;
