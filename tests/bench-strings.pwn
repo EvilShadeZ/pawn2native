@@ -6,6 +6,8 @@
 const N = 1000;
 new gSink, gCommand[] = "/vehicle", gName[] = "Some_Player", gSame[] = "Some_Player";
 new gLine[] = "The quick brown fox jumps over the lazy dog and runs away from it, as far as it can";
+new gPacked[] = !"The quick brown fox jumps over the lazy dog and runs away from it, as far as it can";
+new gPacked2[] = !"The quick brown fox jumps over the lazy dog and runs away from it, as far as it could";
 new gLine2[] = "The quick brown fox jumps over the lazy dog and runs away from it, as far as it could";
 
 Nothing() { for (new i; i < N; i++) gSink += gLine[i & 7]; }
@@ -15,6 +17,9 @@ SameNameNoCase() { for (new i; i < N; i++) gSink += strcmp(gName, gSame, true); 
 LongLines() { for (new i; i < N; i++) gSink += strcmp(gLine, gLine2); }
 FindWord() { for (new i; i < N; i++) gSink += strfind(gLine, "lazy"); }
 FindWordNoCase() { for (new i; i < N; i++) gSink += strfind(gLine, "LAZY", true); }
+FindPacked() { for (new i; i < N; i++) gSink += strfind(gPacked, "lazy"); }
+ComparePacked() { for (new i; i < N; i++) gSink += strcmp(gPacked, gPacked2); }
+LengthPacked() { for (new i; i < N; i++) gSink += strlen(gPacked); }
 LengthName() { for (new i; i < N; i++) gSink += strlen(gName); }
 LengthLine() { for (new i; i < N; i++) gSink += strlen(gLine); }
 
@@ -23,7 +28,7 @@ LengthLine() { for (new i; i < N; i++) gSink += strlen(gLine); }
 main() {}
 public OnGameModeInit()
 {
-	RUN(Nothing) RUN(OtherCommand) RUN(SameName) RUN(SameNameNoCase) RUN(LongLines) RUN(FindWord) RUN(FindWordNoCase) RUN(LengthName) RUN(LengthLine)
+	RUN(Nothing) RUN(OtherCommand) RUN(SameName) RUN(SameNameNoCase) RUN(LongLines) RUN(FindWord) RUN(FindWordNoCase) RUN(FindPacked) RUN(ComparePacked) RUN(LengthPacked) RUN(LengthName) RUN(LengthLine)
 	printf("BENCH done %d", gSink & 1);
 	return 1;
 }
