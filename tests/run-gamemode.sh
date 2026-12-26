@@ -4,10 +4,10 @@
 # lead to fake_mysql.py, which returns no rows.
 # Usage: SERVER=folder ./run-gamemode.sh script.amx work-folder seconds [compiled script or folder of them]
 # The log is work-folder/server.log. Settings, all optional except LOADER when a compiled script is given:
-#   LOADER        the loader component (pawn2native.py --loader)
+#   LOADER        the loader component (build_loader.py)
 #   DB_ADDRESSES  database IP addresses the script connects to, answered by the fake database
 #   SKIP          components to leave out, such as chat bridges: "discord-bridge exec"
-#   STUBS         component with replacements for their natives (pawn2native.py --test-stubs)
+#   STUBS         component with replacements for their natives (build_loader.py --test-stubs)
 #   COMPONENTS    extra components to add
 #   PLUGINS, SIDE, EXTRA   plugins, side scripts and extra first plugins, as in config.json: '"streamer"'
 set -e

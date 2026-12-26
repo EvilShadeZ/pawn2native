@@ -25,6 +25,9 @@
 #endif
 #include "hook.h"
 
+// The oldest scripts that the loader still runs, by the number in script_api.h. When that goes up, look at everything the loader reads
+// from a script: an older one doesn't have the new parts. Scripts of 0.2.0 to 0.6.0 have 3, 0.1.0 had 1.
+static const int OLDEST = 3;
 static const char FOLDER[] = "scripts";
 static const int WATCH_TICKS = 200; // about a second: some libraries wait a few ticks before they change the script
 
@@ -86,30 +89,27 @@ static void logLine(const char *format, ...) {
 	g_core->printLn("%s", line);
 }
 
+// Says what to do and leaves out the numbers, they only confuse people.
 // Nothing else in the api can be read then, its other fields may be in different places.
-static void wrongVersion(const std::string &file, int version) {
+static void wrongVersion(const std::string &file, int needs) {
 	const char *line = "[pawn2native] ##############################################################################";
 	const char *loader = EXTENSION == ".dll" ? "pawn2native-loader.dll" : "pawn2native-loader.so";
 	logLine("%s", line);
 	logLine("%s", line);
 	logLine("[pawn2native] ##");
-	if (version > PAWN2NATIVE_API) {
+	if (needs > LOADER_VERSION) {
 		logLine("[pawn2native] ##   YOUR LOADER IS TOO OLD FOR THIS SCRIPT:  %s", file.c_str());
 		logLine("[pawn2native] ##");
-		logLine("[pawn2native] ##   The loader uses format %d, the compiled script format %d (not the release number).", PAWN2NATIVE_API, version);
-		logLine("[pawn2native] ##");
 		logLine("[pawn2native] ##   HOW TO FIX IT:");
-		logLine("[pawn2native] ##   1. Download the new %s:", loader);
+		logLine("[pawn2native] ##   1. Download the newest %s:", loader);
 		logLine("[pawn2native] ##      https://github.com/EvilShadeZ/pawn2native/releases");
 		logLine("[pawn2native] ##   2. Put it in the server's components folder, over the old one.");
 		logLine("[pawn2native] ##   3. Restart the server.");
 	} else {
 		logLine("[pawn2native] ##   THIS COMPILED SCRIPT IS TOO OLD FOR YOUR LOADER:  %s", file.c_str());
 		logLine("[pawn2native] ##");
-		logLine("[pawn2native] ##   The compiled script uses format %d, the loader format %d (not the release number).", version, PAWN2NATIVE_API);
-		logLine("[pawn2native] ##");
 		logLine("[pawn2native] ##   HOW TO FIX IT:");
-		logLine("[pawn2native] ##   1. Download the pawn2native release that your loader is from:");
+		logLine("[pawn2native] ##   1. Download the newest pawn2native:");
 		logLine("[pawn2native] ##      https://github.com/EvilShadeZ/pawn2native/releases");
 		logLine("[pawn2native] ##   2. Compile the script again with it.");
 		logLine("[pawn2native] ##   3. Restart the server.");
@@ -253,7 +253,7 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 	bool ticked = false;
 
 	StringView componentName() const override { return "Compiled script loader"; }
-	SemanticVersion componentVersion() const override { return SemanticVersion(0, 6, 0, 0); }
+	SemanticVersion componentVersion() const override { return SemanticVersion(LOADER_VERSION, 0, 0, 0); }
 	void onLoad(ICore *core) override {
 		g_core = core;
 		core->getEventDispatcher().addEventHandler(this);
@@ -274,12 +274,15 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 			}
 			auto get = (const CompiledScriptApi *(*)())findSymbol(library, "pawn2native_script");
 			const CompiledScriptApi *api = get ? get() : nullptr;
-			if (!api || api->version != PAWN2NATIVE_API) {
+			if (!api || api->version < OLDEST || api->version > LOADER_VERSION) {
 				if (api) wrongVersion(file, api->version);
 				else logLine("[pawn2native] %s isn't a script compiled by pawn2native, ignoring it", file.c_str());
 				closeLibrary(library);
 				continue;
 			}
+			auto expects = (ExpectsFn)findSymbol(library, "pawn2native_expects_loader");
+			if (expects && expects() > LOADER_VERSION)
+				logLine("[pawn2native] %s was made for a newer loader. Trying it anyway, but better download the newest one: https://github.com/EvilShadeZ/pawn2native/releases", file.c_str());
 			logLine("[pawn2native] loaded %s%s", file.c_str(), api->image ? " (can replace an empty script)" : "");
 			std::error_code error;
 			FileTime time = std::filesystem::last_write_time(std::string(FOLDER) + "/" + file, error);

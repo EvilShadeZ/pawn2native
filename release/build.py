@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Pack pawn2native, Python and g++ into one program that needs nothing installed. Runs on Ubuntu.
 
-  python3 release/build.py out/pawn2native --loader-file pawn2native-loader.so
-  python3 release/build.py out/pawn2native.exe --loader-file pawn2native-loader.dll --windows winlibs/mingw32 python-embed
+  python3 release/build.py out/pawn2native
+  python3 release/build.py out/pawn2native.exe --windows winlibs/mingw32 python-embed
 
 The Windows one takes the unpacked 32-bit msvcrt version of g++ from https://winlibs.com and the "embeddable package" (64-bit) from
 https://python.org. It needs g++-mingw-w64-i686, or Wine. The Linux one takes this computer's own Python and g++, so compiled scripts come out the same as with pawn2native.py here. It needs
@@ -69,12 +69,10 @@ def packages(files):
                   for p in found)
 
 
-def add_app(add, loader, extension):
+def add_app(add):
     for f in (APP / "pawn2native.py", APP / "LICENSE", *(APP / "src").iterdir()):
-        if f.is_file():
+        if f.is_file() and f.name not in ("loader.cpp", "crashdetect.cpp", "hook.h"):
             add(f"app/{f.relative_to(APP)}", f)
-    if loader:
-        add(f"app/pawn2native-loader{extension}", loader)
 
 
 def add_common_licences(add):
@@ -98,18 +96,17 @@ def finish(output, launcher, payload, files):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("output", type=Path)
-    p.add_argument("--loader-file", type=Path, help="also pack this loader, for --loader")
     p.add_argument("--windows", type=Path, nargs=2, metavar=("MINGW32", "PYTHON"))
     a = p.parse_args()
     if not shutil.which("dpkg-query"):
         sys.exit("only works on Ubuntu for now: the licences come from its packages")
     if a.windows:
-        windows(a.output, a.loader_file, *a.windows)
+        windows(a.output, *a.windows)
     else:
-        linux(a.output, a.loader_file)
+        linux(a.output)
 
 
-def linux(output, loader):
+def linux(output):
     files = {}  # path when unpacked: (kind, contents)
     origins = []  # files from this computer's packages
 
@@ -144,7 +141,7 @@ def linux(output, loader):
         origins.append(LIBS / name)
 
     # pawn2native and the part of Python's library it uses.
-    add_app(add, loader, ".so")
+    add_app(add)
     library = Path(sysconfig.get_path("stdlib"))
     used = set()
     for script in ("pawn2native.py", "src/amx2cpp.py", "src/hollow.py"):
@@ -222,7 +219,7 @@ def dlls(program):
     return re.findall(r"DLL Name: (\S+)", run("objdump", "-p", program))
 
 
-def windows(output, loader, mingw, python):
+def windows(output, mingw, python):
     files, first = {}, {}
 
     def add(path, source, to=files):
@@ -240,7 +237,7 @@ def windows(output, loader, mingw, python):
     add(f"mingw32/lib/gcc/i686-w64-mingw32/{version}/libgcc.a", mingw / f"lib/gcc/i686-w64-mingw32/{version}/libgcc.a")
     for name in ("msvcrt", "kernel32", "ucrtbase"):
         add(f"mingw32/i686-w64-mingw32/lib/lib{name}.a", mingw / f"i686-w64-mingw32/lib/lib{name}.a")
-    add_app(add, loader, ".dll")
+    add_app(add)
     add_common_licences(add)
     files["licences/README.txt"] = FILE, (WINDOWS_NOTICE + (mingw / "version_info.txt").read_text()).encode()
 

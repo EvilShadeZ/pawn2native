@@ -59,7 +59,7 @@ check() { # script, plugins, name, port, case, compiled script if it has another
 }
 
 for f in crash-plugin pause-plugin; do g++ -m32 -shared -fPIC -nostdlib -ffreestanding -O1 $f.cpp -o "$O/$f.so" || exit 1; done
-python3 -B ../pawn2native.py --loader "$O/loader.so" > "$O/loader.txt" 2>&1 || { cat "$O/loader.txt"; exit 1; }
+python3 -B ../build_loader.py "$O/loader.so" > "$O/loader.txt" 2>&1 || { cat "$O/loader.txt"; exit 1; }
 build() {
 	local pauses=; [ $1 = sleeps ] && pauses="--pauses PauseFor"
 	LD_LIBRARY_PATH="$S/qawno" "$S/qawno/pawncc" $1.pwn "-i$I" "-i$S/qawno/include" "-o$O/$1" '-;+' '-(+' -d2 > "$O/$1-pawncc.txt" 2>&1 || { cat "$O/$1-pawncc.txt"; return 1; }
