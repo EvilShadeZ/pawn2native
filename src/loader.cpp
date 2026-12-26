@@ -92,6 +92,7 @@ static void logLine(const char *format, ...) {
 	g_core->printLn("%s", line);
 }
 
+// Says what to do and leaves out the numbers, they only confuse people.
 // Nothing else in the api can be read then, its other fields may be in different places.
 static void wrongVersion(const std::string &file, int needs) {
 	const char *line = "[pawn2native] ##############################################################################";
@@ -102,8 +103,6 @@ static void wrongVersion(const std::string &file, int needs) {
 	if (needs > VERSION) {
 		logLine("[pawn2native] ##   YOUR LOADER IS TOO OLD FOR THIS SCRIPT:  %s", file.c_str());
 		logLine("[pawn2native] ##");
-		logLine("[pawn2native] ##   It needs loader %d or newer. You have loader %d.", needs, VERSION);
-		logLine("[pawn2native] ##");
 		logLine("[pawn2native] ##   HOW TO FIX IT:");
 		logLine("[pawn2native] ##   1. Download the newest %s:", loader);
 		logLine("[pawn2native] ##      https://github.com/EvilShadeZ/pawn2native/releases");
@@ -111,8 +110,6 @@ static void wrongVersion(const std::string &file, int needs) {
 		logLine("[pawn2native] ##   3. Restart the server.");
 	} else {
 		logLine("[pawn2native] ##   THIS COMPILED SCRIPT IS TOO OLD FOR YOUR LOADER:  %s", file.c_str());
-		logLine("[pawn2native] ##");
-		logLine("[pawn2native] ##   It was made for loader %d. You have loader %d, which runs scripts made for loader %d or newer.", needs, VERSION, OLDEST);
 		logLine("[pawn2native] ##");
 		logLine("[pawn2native] ##   HOW TO FIX IT:");
 		logLine("[pawn2native] ##   1. Download the newest pawn2native:");
@@ -300,7 +297,6 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 	void onInit(IComponentList *components) override {
 		pawn = components->queryComponent<IPawnComponent>();
 		if (!pawn) return logLine("[pawn2native] no Pawn component");
-		logLine("[pawn2native] loader %d", VERSION);
 		loadFolder();
 		pawn->getEventDispatcher().addEventHandler(this);
 		g_execHook.install(*components);

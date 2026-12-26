@@ -39,8 +39,10 @@ python3 build_loader.py path/to/server/components/pawn2native-loader.so
 
 ## Versions
 
-The compiler and the loader have their own releases: tags like `v0.7.0` for the compiler and `loader-4` for the loader and crashdetect. The
-loader's number only goes up when the loader changes. A compiled script says which loader it needs, and every newer one runs it too.
+The newest loader runs every script that was compiled with 0.2.0 or later, so it only has to be downloaded again when the server log says so.
+
+For releases: the loader has a number of its own (`VERSION` in `src/loader.cpp`, tag `loader-4`, together with crashdetect) that goes up when it
+changes. Every script stores the lowest one it needs. The compiler has normal versions, with tags like `v0.7.0`.
 
 ## Files
 
