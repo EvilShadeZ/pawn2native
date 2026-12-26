@@ -647,6 +647,10 @@ extern "C" EXPORT int pawn2native_direct(void *script, int *result, int index, S
 	return index < 0 ? resume(amx, result) : start(amx, result, index, false); // AMX_EXEC_CONT is -2
 }
 
+// Not the newest loader, but the first one that can run this script: raise it only when scripts need something new from the loader.
+// Loaders before 0.7.0 don't look at it. If a script would go wrong with those, raise PAWN2NATIVE_API too.
+enum { NEEDS_LOADER = LOADER_VERSION(0, 2, 0) };
+extern "C" EXPORT int pawn2native_needs_loader() { return NEEDS_LOADER; }
 extern "C" EXPORT const CompiledScriptApi *pawn2native_script() {
 	static const CompiledScriptApi api = { PAWN2NATIVE_API, SCRIPT_NAME, SOURCE_CRC, script_image, pawn2native_attach, pawn2native_detach };
 	return &api;

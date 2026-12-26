@@ -17,10 +17,10 @@ import sys
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent.parent / "src"
-OPTIONAL = "pawn2native_direct"  # see src/direct.h: loader and scripts work with or without it, in every combination
-# One line for every number that the loader runs, never change an old one: files with that number are on people's servers.
+OPTIONAL = {"pawn2native_direct", "pawn2native_needs_loader"}  # see src/direct.h: loader and scripts work with or without it, in every combination
+# The first loader version that knew it, and a fingerprint. One line for every number that the loader runs, never change an old one: files with that number are on people's servers.
 KNOWN = {
-    3: "c3f83db184f63d19",
+    3: ((0, 2, 0), "c3f83db184f63d19"),
 }
 
 
@@ -32,21 +32,24 @@ def shared(api, plugin, loader):
     api = plain(api)
     number = int(re.search(r"PAWN2NATIVE_API=(\d+)", api)[1])
     parts = [re.sub(r"PAWN2NATIVE_API=\d+", "PAWN2NATIVE_API", api)]
-    parts += sorted(e for e in re.findall(r'extern"C"EXPORT([^{;]*)', plain(plugin)) if OPTIONAL not in e)
-    parts += sorted(set(re.findall(r'findSymbol\(library,"(\w+)"', plain(loader))) - {OPTIONAL})
+    parts += sorted(e for e in re.findall(r'extern"C"EXPORT([^{;]*)', plain(plugin)) if not any(o in e for o in OPTIONAL))
+    parts += sorted(set(re.findall(r'findSymbol\(library,"(\w+)"', plain(loader))) - OPTIONAL)
     return number, hashlib.sha256("\n".join(parts).encode()).hexdigest()[:16]
 
 
-def problem(number, found, oldest, known=KNOWN):
+def problem(number, found, oldest, needs, loader, known=KNOWN):
     if oldest != min(known):
         return f"The loader runs scripts from number {oldest} on (OLDEST_API in src/loader.cpp), but KNOWN in tests/api_version.py starts at {min(known)}"
     if number < max(known):
         return f"PAWN2NATIVE_API went back to {number}, but {max(known)} was used already"
     if number not in known:
-        return f"PAWN2NATIVE_API is now {number}. Add this line to KNOWN in tests/api_version.py:\n    {number}: \"{found}\","
-    if known[number] != found:
+        return f"PAWN2NATIVE_API is now {number}. Add this line to KNOWN in tests/api_version.py:\n    {number}: ({loader}, \"{found}\"),"
+    if known[number][1] != found:
         return (f"The part shared by the loader and compiled scripts has changed, but PAWN2NATIVE_API is still {number}.\n"
-                f"Raise it to {number + 1} in src/script_api.h, and add this line to KNOWN in tests/api_version.py:\n    {number + 1}: \"{found}\",")
+                f"Raise it to {number + 1} in src/script_api.h, and add this line to KNOWN in tests/api_version.py:\n    {number + 1}: (loader version, \"{found}\"),")
+    if not known[number][0] <= needs <= loader:
+        return (f"Scripts say that they need loader {needs} (NEEDS_LOADER in src/plugin.cpp). That has to be at least {known[number][0]}, "
+                f"the first with number {number}, and not newer than the loader itself, {loader}")
     return None
 
 
@@ -76,9 +79,11 @@ if __name__ == "__main__":
     api, plugin, loader = ((SRC / f).read_text() for f in ("script_api.h", "plugin.cpp", "loader.cpp"))
     number, found = shared(api, plugin, loader)
     oldest = int(re.search(r"OLDEST_API = (\d+)", loader)[1])
-    error = problem(number, found, oldest)
+    needs = tuple(map(int, re.search(r"NEEDS_LOADER = LOADER_VERSION\((\d+), (\d+), (\d+)\)", plugin).groups()))
+    version = tuple(map(int, re.search(r"VERSION\[\] = \{ (\d+), (\d+), (\d+) \}", loader).groups()))
+    error = problem(number, found, oldest, needs, version)
     if not error and os.environ.get("GITHUB_REF_TYPE") == "tag":
         error = release(os.environ["GITHUB_REF_NAME"])
     if error:
         sys.exit(error)
-    print(f"loader and scripts: number {number}, unchanged. The loader runs {oldest} to {number}")
+    print(f"loader and scripts: number {number}, unchanged. The loader runs {oldest} to {number}. Scripts need loader {'.'.join(map(str, needs))}")

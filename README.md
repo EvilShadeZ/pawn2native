@@ -41,8 +41,9 @@ python3 pawn2native.py --loader path/to/server/components/pawn2native-loader.so
 
 ## Versions
 
-The compiler and the loader have their own versions and releases: tags `v0.6.0` and `loader-v0.7.0` (with crashdetect). A new compiler doesn't
-need a new loader, and scripts don't need to be compiled again for a new loader, unless the server log says so.
+The compiler and the loader have their own versions and releases: tags like `v0.7.0` and `loader-v0.7.0` (with crashdetect). Each version only
+goes up when that part changes. A compiled script says which loader version it needs, and works with every newer one unless the server log
+says otherwise.
 
 ## Files
 

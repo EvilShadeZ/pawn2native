@@ -29,7 +29,7 @@ import tempfile
 import zlib
 from pathlib import Path
 
-VERSION = "0.6.0"  # of the compiler (tag v0.6.0). The loader has its own, in src/loader.cpp
+VERSION = "0.7.0"  # of the compiler (tag v0.7.0). The loader has its own, in src/loader.cpp
 PACKED = os.environ.get("PAWN2NATIVE_PACKED")  # the single-file version, made by release/build.py: how it was started
 HERE = (Path(__file__).absolute() if PACKED else Path(__file__).resolve()).parent  # windows.c may give a short name, keep it
 SRC = HERE / "src"
