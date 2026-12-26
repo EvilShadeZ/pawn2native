@@ -6,7 +6,8 @@ Checked are src/script_api.h and the functions that scripts export for the loade
 neither do other changes to the loader or the compiler. What those functions do can't be checked: raise the number
 yourself when that changes in a way that older loaders can't handle.
 
-It also fails when the loader stops running older scripts, and for a release when the tag and the version in the code differ.
+It also fails when the loader stops running older scripts, and for a release when the tag and the compiler's version differ, or when
+the loader has changed without a new number.
 """
 import hashlib
 import os
@@ -49,17 +50,19 @@ def problem(number, found, oldest, version, known=KNOWN):
     return None
 
 
-def release(tag, number, version):
-    """The compiler (tag v1.2.3) and the server components (tag loader-4) have their own releases."""
-    if tag.startswith("loader-"):
-        crashdetect = re.search(r"SemanticVersion\((\d+), 0, 0, 0\)", (SRC / "crashdetect.cpp").read_text())[1]
-        return None if tag == f"loader-{version}" == f"loader-{crashdetect}" else f"This is release {tag}, but the loader is {version} and crashdetect {crashdetect}"
+def release(tag, version):
+    """Every release has the compiler, the loader and crashdetect in it. Only the compiler has the version of the tag."""
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=SRC, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
     compiler = re.search(r'^VERSION = "(.*?)"', (SRC.parent / "pawn2native.py").read_text(), re.M)[1]
     if f"v{compiler}" != tag:
         return f"This is release {tag}, but pawn2native.py says {compiler}"
-    released = subprocess.run(["git", "tag", "--list", "loader-*"], cwd=SRC, check=True, stdout=subprocess.PIPE, text=True).stdout.split()
-    if number > 3 and f"loader-{number}" not in released:  # 3 is in the releases up to v0.6.0
-        return f"Scripts need loader {number}, which isn't released yet. Release it first"
+    tags = git("tag", "--list", "v*", "--sort=version:refname").split()
+    before = [t for t in tags if t != tag][-1]
+    old = re.search(r"int VERSION = (\d+)", git("show", f"{before}:src/loader.cpp"))
+    changed = [n for n in ("loader.cpp", "hook.h", "direct.h", "script_api.h") if git("show", f"{before}:src/{n}") != (SRC / n).read_text()]
+    if changed and version <= (int(old[1]) if old else 3):  # up to v0.6.0 it had no number, and counts as 3
+        return f"The loader has changed since {before} ({', '.join(changed)}). Raise VERSION in src/loader.cpp"
     return None
 
 
@@ -69,7 +72,7 @@ if __name__ == "__main__":
     oldest, version = (int(re.search(rf"int {n} = (\d+)", loader)[1]) for n in ("OLDEST", "VERSION"))
     error = problem(number, found, oldest, version)
     if not error and os.environ.get("GITHUB_REF_TYPE") == "tag":
-        error = release(os.environ["GITHUB_REF_NAME"], number, version)
+        error = release(os.environ["GITHUB_REF_NAME"], version)
     if error:
         sys.exit(error)
     print(f"loader {version} runs scripts that need loader {oldest} to {version}. New scripts need loader {number}")

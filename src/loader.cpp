@@ -25,7 +25,7 @@
 #endif
 #include "hook.h"
 
-// The loader's version: 1 higher whenever the loader changes, for its own releases (tag loader-4, together with crashdetect). It runs
+// The loader's version: 1 higher in every release where the loader has changed. Only for us, people just get the newest one. It runs
 // scripts that need any loader from OLDEST up to itself. When a script's number goes up, look at everything the loader reads from
 // a script: an older one doesn't have the new parts. Releases 0.2.0 to 0.6.0 all had loader 3, 0.1.0 had 1 without a checksum.
 static const int VERSION = 4;
