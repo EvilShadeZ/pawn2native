@@ -647,6 +647,7 @@ extern "C" EXPORT int pawn2native_direct(void *script, int *result, int index, S
 	return index < 0 ? resume(amx, result) : start(amx, result, index, false); // AMX_EXEC_CONT is -2
 }
 
+extern "C" EXPORT int pawn2native_expects_loader() { return LOADER_VERSION; }
 extern "C" EXPORT const CompiledScriptApi *pawn2native_script() {
 	static const CompiledScriptApi api = { PAWN2NATIVE_API, SCRIPT_NAME, SOURCE_CRC, script_image, pawn2native_attach, pawn2native_detach };
 	return &api;

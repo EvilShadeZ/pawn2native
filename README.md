@@ -42,8 +42,8 @@ python3 build_loader.py path/to/server/components/pawn2native-loader.so
 Every release has the compiler and the newest loader in it. The loader rarely changes, and the server log says when a new one is needed. A new
 loader also runs scripts that were compiled with 0.2.0 or later.
 
-The loader has a number of its own, `PAWN2NATIVE_API` in `src/script_api.h`, that goes up when it changes. The compiler writes it into every
-script, so the loader can check it.
+The loader has a number of its own, `LOADER_VERSION` in `src/direct.h`, that goes up when it changes. The compiler writes it into every script as
+the loader it expects, together with the oldest loader that can run it. A loader in between tries the script and says so in the log.
 
 ## Files
 
