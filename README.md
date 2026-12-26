@@ -65,7 +65,7 @@ the loader it expects, together with the oldest loader that can run it. A loader
 | `tests/old_releases.py` | scripts compiled with older releases, on the new loader |
 | `tests/ysi_tests/` | YSI 5 scripts that check every answer, `run.py` there runs them as Pawn and compiled |
 | `tests/run-legacy.sh` | legacy plugins: PawnPlus threads and forks, a pausing native, pp_foreach, pp_hooks, streamer, and a crash with crashdetect. Linux only |
-| `tests/bench.pwn`, `tests/bench-maths.pwn`, `tests/bench-pause.pwn` | the speed tests on the wiki |
+| `tests/bench.pwn`, `tests/bench-maths.pwn`, `tests/bench-pause.pwn`, `tests/bench-heavy.pwn` | the speed tests on the wiki |
 | `tests/run-gamemode.sh` | runs a real gamemode with no network and a fake database |
 
 The tests need a server folder: `SERVER=path/to/server tests/compare.sh`.
