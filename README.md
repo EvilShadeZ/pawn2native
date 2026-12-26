@@ -8,15 +8,13 @@ It needs no changes to the script. Experimental.
 ## Quick start
 
 1. Download `pawn2native.exe` (Windows) or `pawn2native` (Linux) from the [releases](https://github.com/EvilShadeZ/pawn2native/releases).
-2. Once, [install the loader](https://github.com/EvilShadeZ/pawn2native/wiki/Launching) in the server:
-   ```
-   pawn2native --loader path/to/server/components/pawn2native-loader.dll
-   ```
-   (`pawn2native-loader.so` on Linux, where you first run `chmod +x pawn2native` and then write `./pawn2native`)
+2. Once, download the newest loader from the [releases](https://github.com/EvilShadeZ/pawn2native/releases) too, `pawn2native-loader.dll` (Windows) or
+   `pawn2native-loader.so` (Linux), and [put it in the server's `components` folder](https://github.com/EvilShadeZ/pawn2native/wiki/Launching).
 3. After every Pawn compile, [compile the script](https://github.com/EvilShadeZ/pawn2native/wiki/Compiling):
    ```
    pawn2native path/to/server/gamemodes/gamemode.amx
    ```
+   (on Linux, first run `chmod +x pawn2native` once, and then write `./pawn2native`)
 4. Start the server and look for `compiled code active` in the [log](https://github.com/EvilShadeZ/pawn2native/wiki/Log-messages).
 
 More: [build options](https://github.com/EvilShadeZ/pawn2native/wiki/Build-options), [plugins and libraries](https://github.com/EvilShadeZ/pawn2native/wiki/Plugins-and-libraries),
@@ -35,21 +33,21 @@ To run it from the source code, use `python3 pawn2native.py` with [your own g++]
 To build the Linux loader yourself, you also need the open.mp SDK (`--sdk` or `$SDK`) and a folder with `amx/amx.h` (`--amx-headers` or
 `$AMXH`). A SampSharp checkout next to this folder is found by itself.
 ```bash
-python3 pawn2native.py --loader path/to/server/components/pawn2native-loader.so
+python3 build_loader.py path/to/server/components/pawn2native-loader.so
 ```
 `--crashdetect FILE` does the same for the optional [pawn2native-crashdetect](https://github.com/EvilShadeZ/pawn2native/wiki/pawn2native-crashdetect).
 
 ## Versions
 
-The compiler and the loader have their own versions and releases: tags like `v0.7.0` and `loader-v0.7.0` (with crashdetect). Each version only
-goes up when that part changes. A compiled script says which loader version it needs, and works with every newer one unless the server log
-says otherwise.
+The compiler and the loader have their own releases: tags like `v0.7.0` for the compiler and `loader-4` for the loader and crashdetect. The
+loader's number only goes up when the loader changes. A compiled script says which loader it needs, and every newer one runs it too.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `pawn2native.py` | the command |
+| `pawn2native.py` | the command: compiles scripts |
+| `build_loader.py` | builds the loader and crashdetect for Linux |
 | `src/amx2cpp.py`, `src/runtime.h` | bytecode to C++ |
 | `src/hollow.py` | copy of a script with its compiled code wiped (used by `--embed`) |
 | `release/` | makes the single-file versions, `build.py` there says how |

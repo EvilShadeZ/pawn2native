@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Fails when the part that the loader and compiled scripts share has changed, but its number (PAWN2NATIVE_API in
-src/script_api.h) has not. Without a new number, an old loader would try to use a new script or the other way round.
+"""Fails when the part that the loader and compiled scripts share has changed, but the loader that scripts need (PAWN2NATIVE_API
+in src/script_api.h) has not. Without a new number, an old loader would try to use a new script.
 
 Checked are src/script_api.h and the functions that scripts export for the loader. Comments and spacing don't count, and
 neither do other changes to the loader or the compiler. What those functions do can't be checked: raise the number
-yourself when that changes in a way that older files can't handle.
+yourself when that changes in a way that older loaders can't handle.
 
-It also fails when the loader stops running scripts with an older number, and for a release when the tag
-and the version in the code differ, see release().
+It also fails when the loader stops running older scripts, and for a release when the tag and the version in the code differ.
 """
 import hashlib
 import os
@@ -17,10 +16,10 @@ import sys
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent.parent / "src"
-OPTIONAL = {"pawn2native_direct", "pawn2native_needs_loader"}  # see src/direct.h: loader and scripts work with or without it, in every combination
-# The first loader version that knew it, and a fingerprint. One line for every number that the loader runs, never change an old one: files with that number are on people's servers.
+OPTIONAL = "pawn2native_direct"  # see src/direct.h: loader and scripts work with or without it, in every combination
+# One line for every number that the loader runs, never change an old one: files with that number are on people's servers.
 KNOWN = {
-    3: ((0, 2, 0), "c3f83db184f63d19"),
+    3: "c3f83db184f63d19",
 }
 
 
@@ -32,58 +31,45 @@ def shared(api, plugin, loader):
     api = plain(api)
     number = int(re.search(r"PAWN2NATIVE_API=(\d+)", api)[1])
     parts = [re.sub(r"PAWN2NATIVE_API=\d+", "PAWN2NATIVE_API", api)]
-    parts += sorted(e for e in re.findall(r'extern"C"EXPORT([^{;]*)', plain(plugin)) if not any(o in e for o in OPTIONAL))
-    parts += sorted(set(re.findall(r'findSymbol\(library,"(\w+)"', plain(loader))) - OPTIONAL)
+    parts += sorted(e for e in re.findall(r'extern"C"EXPORT([^{;]*)', plain(plugin)) if OPTIONAL not in e)
+    parts += sorted(set(re.findall(r'findSymbol\(library,"(\w+)"', plain(loader))) - {OPTIONAL})
     return number, hashlib.sha256("\n".join(parts).encode()).hexdigest()[:16]
 
 
-def problem(number, found, oldest, needs, loader, known=KNOWN):
+def problem(number, found, oldest, version, known=KNOWN):
     if oldest != min(known):
-        return f"The loader runs scripts from number {oldest} on (OLDEST_API in src/loader.cpp), but KNOWN in tests/api_version.py starts at {min(known)}"
-    if number < max(known):
-        return f"PAWN2NATIVE_API went back to {number}, but {max(known)} was used already"
+        return f"The loader runs scripts from {oldest} on (OLDEST in src/loader.cpp), but KNOWN in tests/api_version.py starts at {min(known)}"
+    if not max(known) <= number <= version:
+        return f"Scripts need loader {number} (PAWN2NATIVE_API). That has to be from {max(known)}, used already, to {version}, the loader's VERSION"
     if number not in known:
-        return f"PAWN2NATIVE_API is now {number}. Add this line to KNOWN in tests/api_version.py:\n    {number}: ({loader}, \"{found}\"),"
-    if known[number][1] != found:
-        return (f"The part shared by the loader and compiled scripts has changed, but PAWN2NATIVE_API is still {number}.\n"
-                f"Raise it to {number + 1} in src/script_api.h, and add this line to KNOWN in tests/api_version.py:\n    {number + 1}: (loader version, \"{found}\"),")
-    if not known[number][0] <= needs <= loader:
-        return (f"Scripts say that they need loader {needs} (NEEDS_LOADER in src/plugin.cpp). That has to be at least {known[number][0]}, "
-                f"the first with number {number}, and not newer than the loader itself, {loader}")
+        return f"Scripts need loader {number} now. Add this line to KNOWN in tests/api_version.py:\n    {number}: \"{found}\","
+    if known[number] != found:
+        return (f"The part shared by the loader and compiled scripts has changed, but scripts still say that they need loader {number}.\n"
+                f"Raise VERSION in src/loader.cpp if loader {version} is released already, and set PAWN2NATIVE_API in src/script_api.h to it.")
     return None
 
 
-def release(tag):
-    """The compiler (tag v1.2.3) and the server components (tag loader-v1.2.3) have their own releases and versions."""
-    def read(name):
-        return (SRC / name).read_text()
-    components = {name: ".".join(re.search(pattern, read(name)).groups()) for name, pattern in (
-        ("loader.cpp", r"VERSION\[\] = \{ (\d+), (\d+), (\d+) \}"), ("crashdetect.cpp", r"SemanticVersion\((\d+), (\d+), (\d+), 0\)"))}
-    if tag.startswith("loader-v"):
-        return next((f"This is release {tag}, but src/{name} says {v}" for name, v in components.items() if f"loader-v{v}" != tag), None)
+def release(tag, number, version):
+    """The compiler (tag v1.2.3) and the server components (tag loader-4) have their own releases."""
+    if tag.startswith("loader-"):
+        crashdetect = re.search(r"SemanticVersion\((\d+), 0, 0, 0\)", (SRC / "crashdetect.cpp").read_text())[1]
+        return None if tag == f"loader-{version}" == f"loader-{crashdetect}" else f"This is release {tag}, but the loader is {version} and crashdetect {crashdetect}"
     compiler = re.search(r'^VERSION = "(.*?)"', (SRC.parent / "pawn2native.py").read_text(), re.M)[1]
     if f"v{compiler}" != tag:
         return f"This is release {tag}, but pawn2native.py says {compiler}"
-    # The compiler has a loader packed in. That has to be a released one, or two different loaders have the same version.
-    of = f"loader-v{components['loader.cpp']}"
-    for name in ("loader.cpp", "hook.h", "direct.h", "script_api.h"):
-        r = subprocess.run(["git", "show", f"{of}:src/{name}"], cwd=SRC, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        if r.returncode:
-            return f"The loader packed in has version {of}, which isn't released yet. Release it first"
-        if r.stdout != read(name):
-            return f"src/{name} has changed since {of}. Raise the loader's version and release it first"
+    released = subprocess.run(["git", "tag", "--list", "loader-*"], cwd=SRC, check=True, stdout=subprocess.PIPE, text=True).stdout.split()
+    if number > 3 and f"loader-{number}" not in released:  # 3 is in the releases up to v0.6.0
+        return f"Scripts need loader {number}, which isn't released yet. Release it first"
     return None
 
 
 if __name__ == "__main__":
     api, plugin, loader = ((SRC / f).read_text() for f in ("script_api.h", "plugin.cpp", "loader.cpp"))
     number, found = shared(api, plugin, loader)
-    oldest = int(re.search(r"OLDEST_API = (\d+)", loader)[1])
-    needs = tuple(map(int, re.search(r"NEEDS_LOADER = LOADER_VERSION\((\d+), (\d+), (\d+)\)", plugin).groups()))
-    version = tuple(map(int, re.search(r"VERSION\[\] = \{ (\d+), (\d+), (\d+) \}", loader).groups()))
-    error = problem(number, found, oldest, needs, version)
+    oldest, version = (int(re.search(rf"int {n} = (\d+)", loader)[1]) for n in ("OLDEST", "VERSION"))
+    error = problem(number, found, oldest, version)
     if not error and os.environ.get("GITHUB_REF_TYPE") == "tag":
-        error = release(os.environ["GITHUB_REF_NAME"])
+        error = release(os.environ["GITHUB_REF_NAME"], number, version)
     if error:
         sys.exit(error)
-    print(f"loader and scripts: number {number}, unchanged. The loader runs {oldest} to {number}. Scripts need loader {'.'.join(map(str, needs))}")
+    print(f"loader {version} runs scripts that need loader {oldest} to {version}. New scripts need loader {number}")

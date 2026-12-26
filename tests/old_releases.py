@@ -19,7 +19,7 @@ HERE = Path(__file__).resolve().parent
 
 
 # The first releases whose scripts offered something new to the loader: the script itself, start, watch and direct.
-# 0.1.0 is too old, see OLDEST_API in src/loader.cpp.
+# 0.1.0 is too old, see OLDEST in src/loader.cpp.
 DIFFERENT = ["v0.2.0", "v0.3.0", "v0.4.1", "v0.6.0"]
 
 

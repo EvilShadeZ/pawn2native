@@ -25,12 +25,12 @@
 #endif
 #include "hook.h"
 
-// The loader's own version, raised only when the loader changes, for its own releases (tag loader-v0.7.0, together with crashdetect).
-// Scripts say which version they need (NEEDS_LOADER in plugin.cpp). The compiler has another version, in pawn2native.py.
-static const int VERSION[] = { 0, 7, 0 };
-// The loader runs scripts with every number from this one up to its own. When the number goes up, look at everything the
-// loader reads from a script: an older one doesn't have the new parts. 1 (only release 0.1.0) had no checksum of its .amx.
-static const int OLDEST_API = 3; // the number is what scripts and loaders from before 0.7.0 go by
+// The loader's version: 1 higher whenever the loader changes, for its own releases (tag loader-4, together with crashdetect). It runs
+// scripts that need any loader from OLDEST up to itself. When a script's number goes up, look at everything the loader reads from
+// a script: an older one doesn't have the new parts. Releases 0.2.0 to 0.6.0 all had loader 3, 0.1.0 had 1 without a checksum.
+static const int VERSION = 4;
+static const int OLDEST = 3;
+static_assert(PAWN2NATIVE_API <= VERSION, "scripts need a loader that doesn't exist yet");
 static const char FOLDER[] = "scripts";
 static const int WATCH_TICKS = 200; // about a second: some libraries wait a few ticks before they change the script
 
@@ -92,23 +92,17 @@ static void logLine(const char *format, ...) {
 	g_core->printLn("%s", line);
 }
 
-static const int LOADER = LOADER_VERSION(VERSION[0], VERSION[1], VERSION[2]);
-static std::string versionName(int version) {
-	return std::to_string(version / 10000) + "." + std::to_string(version / 100 % 100) + "." + std::to_string(version % 100);
-}
-
 // Nothing else in the api can be read then, its other fields may be in different places.
-static void wrongVersion(const std::string &file, bool tooNew, int needs) {
+static void wrongVersion(const std::string &file, int needs) {
 	const char *line = "[pawn2native] ##############################################################################";
 	const char *loader = EXTENSION == ".dll" ? "pawn2native-loader.dll" : "pawn2native-loader.so";
 	logLine("%s", line);
 	logLine("%s", line);
 	logLine("[pawn2native] ##");
-	if (tooNew) {
+	if (needs > VERSION) {
 		logLine("[pawn2native] ##   YOUR LOADER IS TOO OLD FOR THIS SCRIPT:  %s", file.c_str());
 		logLine("[pawn2native] ##");
-		if (needs > LOADER) logLine("[pawn2native] ##   It needs loader %s or newer. You have loader %s.", versionName(needs).c_str(), versionName(LOADER).c_str());
-		else logLine("[pawn2native] ##   It needs a newer one. You have loader %s.", versionName(LOADER).c_str());
+		logLine("[pawn2native] ##   It needs loader %d or newer. You have loader %d.", needs, VERSION);
 		logLine("[pawn2native] ##");
 		logLine("[pawn2native] ##   HOW TO FIX IT:");
 		logLine("[pawn2native] ##   1. Download the newest %s:", loader);
@@ -118,7 +112,7 @@ static void wrongVersion(const std::string &file, bool tooNew, int needs) {
 	} else {
 		logLine("[pawn2native] ##   THIS COMPILED SCRIPT IS TOO OLD FOR YOUR LOADER:  %s", file.c_str());
 		logLine("[pawn2native] ##");
-		logLine("[pawn2native] ##   You have loader %s, which can't run scripts that are this old.", versionName(LOADER).c_str());
+		logLine("[pawn2native] ##   It was made for loader %d. You have loader %d, which runs scripts made for loader %d or newer.", needs, VERSION, OLDEST);
 		logLine("[pawn2native] ##");
 		logLine("[pawn2native] ##   HOW TO FIX IT:");
 		logLine("[pawn2native] ##   1. Download the newest pawn2native:");
@@ -265,7 +259,7 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 	bool ticked = false;
 
 	StringView componentName() const override { return "Compiled script loader"; }
-	SemanticVersion componentVersion() const override { return SemanticVersion(VERSION[0], VERSION[1], VERSION[2], 0); }
+	SemanticVersion componentVersion() const override { return SemanticVersion(VERSION, 0, 0, 0); }
 	void onLoad(ICore *core) override {
 		g_core = core;
 		core->getEventDispatcher().addEventHandler(this);
@@ -286,11 +280,8 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 			}
 			auto get = (const CompiledScriptApi *(*)())findSymbol(library, "pawn2native_script");
 			const CompiledScriptApi *api = get ? get() : nullptr;
-			auto needsLoader = (NeedsFn)findSymbol(library, "pawn2native_needs_loader");
-			const int needs = needsLoader ? needsLoader() : 0;
-			const bool tooNew = api && (api->version > PAWN2NATIVE_API || needs > LOADER);
-			if (!api || tooNew || api->version < OLDEST_API) {
-				if (api) wrongVersion(file, tooNew, needs);
+			if (!api || api->version < OLDEST || api->version > VERSION) {
+				if (api) wrongVersion(file, api->version);
 				else logLine("[pawn2native] %s isn't a script compiled by pawn2native, ignoring it", file.c_str());
 				closeLibrary(library);
 				continue;
@@ -309,7 +300,7 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 	void onInit(IComponentList *components) override {
 		pawn = components->queryComponent<IPawnComponent>();
 		if (!pawn) return logLine("[pawn2native] no Pawn component");
-		logLine("[pawn2native] loader %s", versionName(LOADER).c_str());
+		logLine("[pawn2native] loader %d", VERSION);
 		loadFolder();
 		pawn->getEventDispatcher().addEventHandler(this);
 		g_execHook.install(*components);

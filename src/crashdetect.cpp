@@ -1784,7 +1784,7 @@ struct CrashDetect final : IComponent, PawnEventHandler, ConsoleEventHandler, Co
 	unsigned char *exec = nullptr; // amx_Exec
 
 	StringView componentName() const override { return "Script error and crash reports"; }
-	SemanticVersion componentVersion() const override { return SemanticVersion(0, 7, 0, 0); }
+	SemanticVersion componentVersion() const override { return SemanticVersion(4, 0, 0, 0); }
 	void onLoad(ICore *core) override { g_core = core; }
 
 	void onInit(IComponentList *components) override {

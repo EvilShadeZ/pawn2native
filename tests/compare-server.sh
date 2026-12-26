@@ -12,7 +12,7 @@ cp "$S/"lib*.so* "$S/log-core.so" "$R/"; cp "$S/components/pawnraknet.cfg" "$R/c
 cp "$S/plugins/"{crashdetect,streamer,PawnPlus,Whirlpool}.so "$R/plugins/"
 for c in Actors Checkpoints Classes CustomModels Dialogs GangZones Menus Objects Pawn Pickups TextDraws TextLabels Timers Variables Vehicles sscanf LegacyNetwork mysql pawnraknet; do cp "$S/components/$c.so" "$R/components/"; done
 mkdir -p "$R/scripts"; rm -f "$R/components/pawn2native-loader.so"
-python3 -B ../pawn2native.py --loader "$O/loader.so" "$O/$N.amx" --work "$O/work" -o "$R/scripts/$N.so" > "$O/build.txt" || { cat "$O/build.txt"; exit 1; }
+python3 -B ../build_loader.py "$O/loader.so" > "$O/build.txt" && python3 -B ../pawn2native.py "$O/$N.amx" --work "$O/work" -o "$R/scripts/$N.so" >> "$O/build.txt" || { cat "$O/build.txt"; exit 1; }
 
 python3 -B fake_mysql.py 17792 & DB=$!; trap 'kill $DB' EXIT
 server() { # $1 = plugins, $2 = output

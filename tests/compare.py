@@ -84,21 +84,18 @@ def maths_calls(work):
 
 
 def other_versions(work, target):
-    """The version script with a number too low and one too high for the loader, and one that needs a newer loader."""
+    """The version script with a number too low and one too high for the loader."""
     if "PAWN2NATIVE" in os.environ:
         return  # a single file can't be changed
     header = (HERE.parent / "src/script_api.h").read_text()
     number = int(re.search(r"PAWN2NATIVE_API = (\d+)", header)[1])
-    oldest = int(re.search(r"OLDEST_API = (\d+)", (HERE.parent / "src/loader.cpp").read_text())[1])
-    for name, other in (("old", oldest - 1), ("new", number + 1), ("needs", number)):
+    oldest, newest = (int(re.search(rf"int {n} = (\d+)", (HERE.parent / "src/loader.cpp").read_text())[1]) for n in ("OLDEST", "VERSION"))
+    for name, other in (("old", oldest - 1), ("new", newest + 1)):
         copy = work / f"tool-{name}"
         shutil.rmtree(copy, ignore_errors=True)
         shutil.copytree(HERE.parent / "src", copy / "src")
         shutil.copy(HERE.parent / "pawn2native.py", copy)
         (copy / "src/script_api.h").write_text(header.replace(f"PAWN2NATIVE_API = {number}", f"PAWN2NATIVE_API = {other}"))
-        if name != "old":
-            plugin = (copy / "src/plugin.cpp").read_text()
-            (copy / "src/plugin.cpp").write_text(re.sub(r"(NEEDS_LOADER = LOADER_VERSION)\(.*?\)", r"\1(98, 7, 6)", plugin))
         r = subprocess.run([sys.executable, "-B", str(copy / "pawn2native.py"), str(work / "version.amx"), "--target", target, "--work", str(copy / "work"),
                             "-o", str(work / name / ("version.dll" if target == "windows" else "version.so"))],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -206,7 +203,6 @@ def mismatched(server, work, loader):
     bad = 0
     for label, compiled, message in (("script too old", work / "old" / f"version{EXT}", "THIS COMPILED SCRIPT IS TOO OLD FOR YOUR LOADER:  version" + EXT),
                                      ("loader too old", work / "new" / f"version{EXT}", "YOUR LOADER IS TOO OLD FOR THIS SCRIPT:  version" + EXT),
-                                     ("loader too old, same number", work / "needs" / f"version{EXT}", "It needs loader 98.7.6 or newer"),
                                      ("not a script", server / "components" / f"Actors{EXT}", f"Actors{EXT} isn't a script compiled by pawn2native")):
         if not compiled.exists():
             print(f"version, {label}: skipped")

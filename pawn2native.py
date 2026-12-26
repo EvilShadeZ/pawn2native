@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Compile any Pawn .amx to native code for a 32-bit open.mp server (Linux or Windows).
 
-  python3 pawn2native.py --loader server/components/pawn2native-loader.so    (once: the component that loads them)
   python3 pawn2native.py server/filterscripts/x.amx     -> server/scripts/x.so
   python3 pawn2native.py server/gamemodes/gm.amx --embed   also packs the script in, so the server can load an
                                                     empty "main() {}" script instead of the real .amx
@@ -13,8 +12,7 @@ translated stay in Pawn.
 
 --target windows makes a .dll instead of a .so. On Linux that needs MinGW (package g++-mingw-w64-i686).
 
-Needs g++. Building the Linux loader also needs the open.mp SDK: --sdk or $SDK, and a folder with amx/amx.h: --amx-headers
-or $AMXH.
+Needs g++. The server also needs the loader: https://github.com/EvilShadeZ/pawn2native/releases, or build_loader.py makes it.
 """
 import argparse
 import concurrent.futures as cf
@@ -29,7 +27,7 @@ import tempfile
 import zlib
 from pathlib import Path
 
-VERSION = "0.7.0"  # of the compiler (tag v0.7.0). The loader has its own, in src/loader.cpp
+VERSION = "0.7.0"  # of the compiler (tag v0.7.0). The loader has its own number, in src/loader.cpp
 PACKED = os.environ.get("PAWN2NATIVE_PACKED")  # the single-file version, made by release/build.py: how it was started
 HERE = (Path(__file__).absolute() if PACKED else Path(__file__).resolve()).parent  # windows.c may give a short name, keep it
 SRC = HERE / "src"
@@ -52,15 +50,12 @@ def run(*cmd):
 
 def main():
     sys.stdout.reconfigure(errors="replace")  # Windows can't print every file name
-    near = HERE.parent / "SampSharp"  # its checkout has both, if there is one next to this folder
     p = argparse.ArgumentParser(description=DOC, formatter_class=argparse.RawDescriptionHelpFormatter)
     if PACKED:
         p.prog = Path(PACKED).name
     p.add_argument("amx", type=Path, nargs="?")
     p.add_argument("--version", action="version", version=f"pawn2native {VERSION}")
-    p.add_argument("--loader", type=Path, metavar="FILE", help="build the loader component")
-    p.add_argument("--crashdetect", type=Path, metavar="FILE", help="build the optional component that reports script errors and crashes")
-    p.add_argument("--test-stubs", type=Path, help="also build the stub component tests/run-gamemode.sh uses")
+    p.add_argument("--loader", nargs="?", const=True, help=argparse.SUPPRESS)  # until 0.6.0
     p.add_argument("--target", choices=("linux", "windows"), default="windows" if os.name == "nt" else "linux")
     p.add_argument("-o", "--output", type=Path)
     p.add_argument("--embed", action="store_true", help="pack the script in, for use with an empty script")
@@ -73,31 +68,18 @@ def main():
     p.add_argument("--pauses", metavar="NATIVES", help="natives of plugins that pause the script (A,B). The code after them then runs compiled too. "
                    "Those of PawnPlus are known already, and others are named in the server log")
     p.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4) * 3 // 4))
-    p.add_argument("--sdk", type=Path, default=os.environ.get("SDK", near / "external/sdk"))
-    p.add_argument("--amx-headers", type=Path, default=os.environ.get("AMXH", near / "src/legacy/SampSharp/includes/sdk"))
     a = p.parse_args()
     if a.slow_maths and a.fast_maths:
         p.error("--slow-maths and --fast-maths are opposites")
-    if not (a.amx or a.loader or a.crashdetect or a.test_stubs):
-        p.error("give a script, or --loader")
+    if a.loader:
+        sys.exit("The loader is a separate download now: https://github.com/EvilShadeZ/pawn2native/releases\n"
+                 "Put it in the server's components folder.")
+    if not a.amx:
+        p.error("give a script")
     tmp = Path(tempfile.gettempdir()) / f"pawn2native-{getattr(os, 'getuid', int)()}"
-    ready = HERE / f"pawn2native-loader{'.dll' if a.target == 'windows' else '.so'}"
-    if PACKED and a.loader:  # there is a ready-made one inside
-        need(ready, f"{a.target} loader in this file")
-        out = a.loader.resolve()
-        out.parent.mkdir(parents=True, exist_ok=True)
-        replace(Path(shutil.copyfile(ready, out.with_name(out.name + ".new"))), out)
-        a.loader = None
     if a.target == "linux":
         need(LIBS / "libstdc++.so.6", "32-bit libstdc++")
-    elif a.loader or a.crashdetect or a.test_stubs:
-        sys.exit("The Windows loader is built with Visual Studio, see .github/workflows/build.yml. "
-                 "Ready-made ones: https://github.com/EvilShadeZ/pawn2native/releases")
-    for source, target in ((SRC / "loader.cpp", a.loader), (SRC / "crashdetect.cpp", a.crashdetect), (HERE / "tests/teststubs.cpp", a.test_stubs)):
-        if target:
-            component(source, target, tmp / "components", Path(a.sdk), Path(a.amx_headers))
-    if a.amx:
-        script(a, tmp)
+    script(a, tmp)
 
 
 def need(path, what):
@@ -147,23 +129,6 @@ def link_dll(gxx, out, work, objects, image, maths):
     run(gxx, *PACKED_FLAGS, "-m32", "-shared", "-nostdlib", "-s", *objects, "-lgcc", *["-lucrtbase"] * maths, "-lmsvcrt", "-lkernel32", "-o", work / "linked.dll")
     shutil.copyfile(work / "linked.dll", new)  # the linker can't write to every folder name
     replace(new, out)
-
-
-def component(source, out, work, sdk, amxh):
-    """Build a component against the open.mp SDK, borrowing the 64-bit system headers."""
-    need(sdk / "include/sdk.hpp", "open.mp SDK (--sdk)")
-    need(amxh / "amx/amx.h", "amx.h (--amx-headers)")
-    (work / "shim/gnu").mkdir(parents=True, exist_ok=True)
-    (work / "shim/gnu/stubs-32.h").touch()
-    version = run("g++", "-dumpversion").strip()
-    includes = [work / "shim", f"/usr/include/x86_64-linux-gnu/c++/{version}", "/usr/include/x86_64-linux-gnu"]
-    system = [amxh, amxh / "linux", sdk / "include", sdk / "lib/glm", sdk / "lib/robin-hood-hashing/src/include",
-              sdk / "lib/span-lite/include", sdk / "lib/string-view-lite/include"]
-    obj = work / (source.stem + ".o")
-    run("g++", *LINUX_FLAGS, "-std=c++17", "-w", "-DHAVE_STDINT_H",
-        "-Dnssv_CONFIG_SELECT_STRING_VIEW=nssv_STRING_VIEW_NONSTD", "-Dspan_CONFIG_SELECT_SPAN=span_SPAN_NONSTD",
-        *(f"-I{i}" for i in includes), *(x for i in system for x in ("-isystem", i)), "-c", source, "-o", obj)
-    link(out, work, [obj])
 
 
 def script(a, tmp):
