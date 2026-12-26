@@ -25,8 +25,9 @@
 #endif
 #include "hook.h"
 
-// The loader's own version, new in every release. Compiled scripts don't depend on it, only on the number in script_api.h.
-static const int VERSION[] = { 0, 6, 0 };
+// The loader's own version, for its own releases (tag loader-v0.7.0, together with crashdetect). The compiler has another one, in
+// pawn2native.py. Whether they work together only depends on the number in script_api.h.
+static const int VERSION[] = { 0, 7, 0 };
 // The loader runs scripts with every number from this one up to its own. When the number goes up, look at everything the
 // loader reads from a script: an older one doesn't have the new parts. 1 (only release 0.1.0) had no checksum of its .amx.
 static const int OLDEST_API = 3;
@@ -112,7 +113,7 @@ static void wrongVersion(const std::string &file, int version) {
 		logLine("[pawn2native] ##   Loader %s runs scripts of %s, this one has format %d.", loaderVersion().c_str(), formats().c_str(), version);
 		logLine("[pawn2native] ##");
 		logLine("[pawn2native] ##   HOW TO FIX IT:");
-		logLine("[pawn2native] ##   1. Download the new %s:", loader);
+		logLine("[pawn2native] ##   1. Download the newest %s:", loader);
 		logLine("[pawn2native] ##      https://github.com/EvilShadeZ/pawn2native/releases");
 		logLine("[pawn2native] ##   2. Put it in the server's components folder, over the old one.");
 		logLine("[pawn2native] ##   3. Restart the server.");
@@ -122,7 +123,7 @@ static void wrongVersion(const std::string &file, int version) {
 		logLine("[pawn2native] ##   Loader %s runs scripts of %s, this one has format %d.", loaderVersion().c_str(), formats().c_str(), version);
 		logLine("[pawn2native] ##");
 		logLine("[pawn2native] ##   HOW TO FIX IT:");
-		logLine("[pawn2native] ##   1. Download pawn2native %s, the release that your loader is from:", loaderVersion().c_str());
+		logLine("[pawn2native] ##   1. Download the newest pawn2native:");
 		logLine("[pawn2native] ##      https://github.com/EvilShadeZ/pawn2native/releases");
 		logLine("[pawn2native] ##   2. Compile the script again with it.");
 		logLine("[pawn2native] ##   3. Restart the server.");

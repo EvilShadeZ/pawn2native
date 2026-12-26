@@ -29,6 +29,7 @@ import tempfile
 import zlib
 from pathlib import Path
 
+VERSION = "0.6.0"  # of the compiler (tag v0.6.0). The loader has its own, in src/loader.cpp
 PACKED = os.environ.get("PAWN2NATIVE_PACKED")  # the single-file version, made by release/build.py: how it was started
 HERE = (Path(__file__).absolute() if PACKED else Path(__file__).resolve()).parent  # windows.c may give a short name, keep it
 SRC = HERE / "src"
@@ -56,6 +57,7 @@ def main():
     if PACKED:
         p.prog = Path(PACKED).name
     p.add_argument("amx", type=Path, nargs="?")
+    p.add_argument("--version", action="version", version=f"pawn2native {VERSION}")
     p.add_argument("--loader", type=Path, metavar="FILE", help="build the loader component")
     p.add_argument("--crashdetect", type=Path, metavar="FILE", help="build the optional component that reports script errors and crashes")
     p.add_argument("--test-stubs", type=Path, help="also build the stub component tests/run-gamemode.sh uses")

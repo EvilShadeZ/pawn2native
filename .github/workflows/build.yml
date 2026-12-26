@@ -22,7 +22,9 @@ jobs:
       - uses: actions/checkout@v4
         with: { repository: pawn-lang/YSI-Includes, ref: "${{ env.YSI_COMMIT }}", submodules: recursive, path: deps/ysi }
       - name: Check the version number shared by loader and scripts
-        run: python3 tests/api_version.py
+        run: |
+          git fetch -q --depth 1 origin 'refs/tags/*:refs/tags/*'
+          python3 tests/api_version.py
       - name: Install compilers
         run: |
           sudo dpkg --add-architecture i386
@@ -51,7 +53,6 @@ jobs:
           python3 tests/reports.py build deps/Server out/windows windows
       - name: Compile test scripts with older releases
         run: |
-          git fetch -q --depth 1 origin 'refs/tags/v*:refs/tags/v*'
           python3 tests/old_releases.py build deps/Server out/linux/old linux
           python3 tests/old_releases.py build deps/Server out/windows/old windows
       - name: Test

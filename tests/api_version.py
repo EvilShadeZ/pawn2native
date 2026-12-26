@@ -6,12 +6,13 @@ Checked are src/script_api.h and the functions that scripts export for the loade
 neither do other changes to the loader or the compiler. What those functions do can't be checked: raise the number
 yourself when that changes in a way that older files can't handle.
 
-It also fails when the loader stops running scripts with an older number, and for a release (a tag like v1.2.3) when the
-loader or crashdetect still has another version.
+It also fails when the loader stops running scripts with an older number, and for a release when the tag
+and the version in the code differ, see release().
 """
 import hashlib
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -49,23 +50,35 @@ def problem(number, found, oldest, known=KNOWN):
     return None
 
 
-def release(tag, loader, crashdetect):
-    """Whether both components have the version of this tag."""
-    for name, text, pattern in (("loader", loader, r"VERSION\[\] = \{ (\d+), (\d+), (\d+) \}"),
-                                ("crashdetect", crashdetect, r"SemanticVersion\((\d+), (\d+), (\d+), 0\)")):
-        version = "v" + ".".join(re.search(pattern, text).groups())
-        if version != tag:
-            return f"This is release {tag}, but src/{name}.cpp says {version}"
+def release(tag):
+    """The compiler (tag v1.2.3) and the server components (tag loader-v1.2.3) have their own releases and versions."""
+    def read(name):
+        return (SRC / name).read_text()
+    components = {name: ".".join(re.search(pattern, read(name)).groups()) for name, pattern in (
+        ("loader.cpp", r"VERSION\[\] = \{ (\d+), (\d+), (\d+) \}"), ("crashdetect.cpp", r"SemanticVersion\((\d+), (\d+), (\d+), 0\)"))}
+    if tag.startswith("loader-v"):
+        return next((f"This is release {tag}, but src/{name} says {v}" for name, v in components.items() if f"loader-v{v}" != tag), None)
+    compiler = re.search(r'^VERSION = "(.*?)"', (SRC.parent / "pawn2native.py").read_text(), re.M)[1]
+    if f"v{compiler}" != tag:
+        return f"This is release {tag}, but pawn2native.py says {compiler}"
+    # The compiler has a loader packed in. That has to be a released one, or two different loaders have the same version.
+    of = f"loader-v{components['loader.cpp']}"
+    for name in ("loader.cpp", "hook.h", "direct.h", "script_api.h"):
+        r = subprocess.run(["git", "show", f"{of}:src/{name}"], cwd=SRC, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        if r.returncode:
+            return f"The loader packed in has version {of}, which isn't released yet. Release it first"
+        if r.stdout != read(name):
+            return f"src/{name} has changed since {of}. Raise the loader's version and release it first"
     return None
 
 
 if __name__ == "__main__":
-    api, plugin, loader, crashdetect = ((SRC / f).read_text() for f in ("script_api.h", "plugin.cpp", "loader.cpp", "crashdetect.cpp"))
+    api, plugin, loader = ((SRC / f).read_text() for f in ("script_api.h", "plugin.cpp", "loader.cpp"))
     number, found = shared(api, plugin, loader)
     oldest = int(re.search(r"OLDEST_API = (\d+)", loader)[1])
     error = problem(number, found, oldest)
     if not error and os.environ.get("GITHUB_REF_TYPE") == "tag":
-        error = release(os.environ["GITHUB_REF_NAME"], loader, crashdetect)
+        error = release(os.environ["GITHUB_REF_NAME"])
     if error:
         sys.exit(error)
     print(f"loader and scripts: number {number}, unchanged. The loader runs {oldest} to {number}")

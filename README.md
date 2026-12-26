@@ -39,6 +39,11 @@ python3 pawn2native.py --loader path/to/server/components/pawn2native-loader.so
 ```
 `--crashdetect FILE` does the same for the optional [pawn2native-crashdetect](https://github.com/EvilShadeZ/pawn2native/wiki/pawn2native-crashdetect).
 
+## Versions
+
+The compiler and the loader have their own versions and releases: tags `v0.6.0` and `loader-v0.7.0` (with crashdetect). A new compiler doesn't
+need a new loader, and scripts don't need to be compiled again for a new loader, unless the server log says so.
+
 ## Files
 
 | File | Purpose |
