@@ -12,6 +12,10 @@ ucell HEA;
 AMX SHELL;
 static jmp_buf *g_abort;
 Regs interpret(ucell, ucell) { halt(1003); }
+Regs call_address(ucell addr, ucell stk) {
+	for (int i = 0; i < ENTRY_COUNT; i++) if (ENTRIES[i].addr == addr && ENTRIES[i].fn) return ENTRIES[i].fn(stk);
+	halt(1003);
+}
 ucell flags() { return 0; }
 void halt(int code) { longjmp(*g_abort, code ? code : -1); }
 void fail(int code, ucell, ucell) { halt(code); }

@@ -16,6 +16,9 @@ Asin() { new Float:s; for (new i; i < N; i++) s += asin(gSmall[i]); gSink += _:s
 Acos() { new Float:s; for (new i; i < N; i++) s += acos(gSmall[i]); gSink += _:s; }
 Atan() { new Float:s; for (new i; i < N; i++) s += atan(gSmall[i]); gSink += _:s; }
 Atan2() { new Float:s; for (new i; i < N; i++) s += atan2(gSmall[i], gValue[i]); gSink += _:s; }
+Fract() { new Float:s; for (new i; i < N; i++) s += floatfract(gValue[i]); gSink += _:s; }
+Power() { new Float:s; for (new i; i < N; i++) s += floatpower(gValue[i], 1.7); gSink += _:s; }
+Log() { new Float:s; for (new i; i < N; i++) s += floatlog(gValue[i] + 1.0); gSink += _:s; }
 
 NothingInt() { new s; for (new i; i < N; i++) s += gNumber[i]; gSink += s; }
 Round() { new s; for (new i; i < N; i++) s += floatround(gValue[i]); gSink += s; }
@@ -47,6 +50,7 @@ public OnGameModeInit()
 	RUN(Acos)
 	RUN(Atan)
 	RUN(Atan2)
+	RUN(Fract) RUN(Power) RUN(Log)
 	RUN(NothingInt)
 	RUN(Round)
 	RUN(Floor)

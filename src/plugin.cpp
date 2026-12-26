@@ -182,6 +182,16 @@ Regs interpret(ucell addr, ucell stk) {
 	return { (ucell)result, g_alt };
 }
 
+Regs call_address(ucell addr, ucell stk) {
+	if (addr <= IMG.code_size - 12) {
+		const ucell *c = (const ucell *)(g_code + addr); // a redirect says which function it is
+		const ucell number = c[2] - MAGIC;
+		if (c[0] == g_proc && c[1] == g_sysreq && number < (ucell)ENTRY_COUNT && !CHANGED[number] && ENTRIES[number].addr == addr)
+			return ENTRIES[number].fn(stk);
+	}
+	return interpret(addr, stk);
+}
+
 ucell flags() { return (ucell)SHELL->flags; }
 
 static void restore_error() {

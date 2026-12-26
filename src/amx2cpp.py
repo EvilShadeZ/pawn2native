@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Proof of concept: translate a compiled Pawn .amx (file version 8, 32-bit cells) to C++.
 
-Usage: python3 amx2cpp.py in.amx out.cpp [--slow-maths] [--windows] [--pauses=native,native]
+Usage: python3 amx2cpp.py in.amx out.cpp [--slow-maths] [--slow-strings] [--windows] [--pauses=native,native]
 
 Every Pawn function becomes one C++ function. Globals, stack and heap stay in one
 AMX-style memory block (D), so all addresses mean the same as in the interpreter.
@@ -102,10 +102,20 @@ FAST_MATHS = {
     **{f"float{f}": f"pri=f2c(lib_{f}(radians(M(stk+4),M(stk+8))));" for f in ("sin", "cos", "tan")},
     **{f: f"pri=degrees(lib_{f}(c2f(M(stk+4))));" for f in ("asin", "acos", "atan")},
     "atan2": "pri=degrees(lib_atan2(c2f(M(stk+4)),c2f(M(stk+8))));",
+    "floatfract": "pri=ffract(M(stk+4));",
+    "floatpower": "pri=f2c(lib_pow(c2f(M(stk+4)),c2f(M(stk+8))));",
+    # no logarithm: a script error, the native reports it
+    "floatlog": "if(c2f(M(stk+4))<=0||c2f(M(stk+8))<=0) {call} else pri=flog(c2f(M(stk+4)),c2f(M(stk+8)));",
     "min": "pri=(cell)M(stk+4)<=(cell)M(stk+8)?M(stk+4):M(stk+8);",
     "max": "pri=(cell)M(stk+4)>=(cell)M(stk+8)?M(stk+4):M(stk+8);",
     # a minimum above the maximum is a script error, the native reports it
     "clamp": "if((cell)M(stk+8)>(cell)M(stk+12)) {call} else pri=clamp(M(stk+4),M(stk+8),M(stk+12));",
+}
+# Text, unless --slow-strings says to call these too. Packed strings and wrong addresses are left to the native.
+FAST_STRINGS = {
+    "strlen": "if(is_text(M(stk+4),stk)) pri=text_length(M(stk+4)); else {call}",
+    "strcmp": "{ucell r=text_compare(M(stk+4),M(stk+8),M(stk+12),(cell)M(stk+16),stk); if(r==NO_ANSWER) {call} else pri=r;}",
+    "strfind": "{ucell r=text_find(M(stk+4),M(stk+8),M(stk+12),(cell)M(stk+16),stk); if(r==NO_ANSWER) {call} else pri=r;}",
 }
 
 
@@ -221,6 +231,31 @@ def blocker(amx, name, args):
 REWRITTEN = {"UnsafeUnrelocateOpcode"}
 
 
+def address_calls(body, tables):
+    """Calls of a function by its address, which hand-written code makes itself: it pushes the address to return to, and
+    then jumps ("lctrl 6; add.c N; push.pri; const.pri function; sctrl 6"). As {address of the sctrl: (function, or None if
+    only known when it runs, return address, address of the lctrl)}. Other uses of these two instructions are not in here."""
+    code = [i for i in body if i[1] not in ("break", "nop")]
+    here = {a for a, _, _ in body[1:]}
+    jumps = {t for _, name, args in body for t in (args[:1] if name == "jump" or name in COND else tables[args[0]][1::2] if name == "switch" else [])}
+    out = {}
+    for i, (at, name, args) in enumerate(code):
+        if name != "lctrl" or args[0] != 6:
+            continue
+        rest = code[i + 1:i + 6]
+        if len(rest) > 1 and rest[1][1:] == ("lctrl", [8]):  # asks a JIT for the address instead, the interpreter ignores it
+            del rest[1]
+        if [n for _, n, _ in rest[:2]] != ["add.c", "push.pri"] or len(rest) < 4 or rest[3][1:] != ("sctrl", [6]):
+            continue
+        _, load, function = rest[2]
+        end = rest[3][0]
+        back = (at + 8 + rest[0][2][0]) % (1 << 32)
+        if load not in ("const.pri", "load.pri", "load.s.pri", "lref.pri", "lref.s.pri") or back not in here or any(at < t <= end for t in jumps):
+            continue
+        out[end] = function[0] if load == "const.pri" else None, back, at
+    return out
+
+
 def rewrites_itself(amx):
     """YSI rewrites parts of the script while it starts (hooks, inline functions, ...). Then compiled code only takes over
     after that, and functions that were changed stay in Pawn. "@CO_" callbacks are the ones that do it. sscanf has one too, but doesn't rewrite anything."""
@@ -301,7 +336,13 @@ def resumes(amx, body, tables, end, reach=None):
     if any(body[0][0] < t < end for _, name, args in body
            for t in (args[:1] if name == "jump" or name in COND else tables[args[0]][1::2] if name == "switch" else [])):
         return False
+    by_address = address_calls(body, tables)
     for i, (a, name, args) in enumerate(body):
+        if a in by_address:
+            to, back, _ = by_address[a]
+            if back < end and (not reach or to is None or to in reach):
+                return False
+            continue
         if name in ("sysreq.c", "sysreq.n"):
             stops = not reach or yields(amx.natives[args[0]][0])
         elif name == "call":
@@ -314,12 +355,13 @@ def resumes(amx, body, tables, end, reach=None):
     return True
 
 
-def resume_points(amx, body, reach):
+def resume_points(amx, body, tables, reach):
     """Where compiled code can go on after a pause: behind each instruction that is expected to pause, or that called a function
     which did. Not after "sysreq.n" (-O2): the interpreter leaves a wrong stack
     pointer behind when that pauses, so such a script crashes as Pawn too."""
-    return [a + 8 for a, name, args in body if name == "sysreq.c" and yields(amx.natives[args[0]][0]) or
-            name == "call" and args[0] in reach or name == "halt" and args[0] == 12]
+    return sorted({a + 8 for a, name, args in body if name == "sysreq.c" and yields(amx.natives[args[0]][0]) or
+                   name == "call" and args[0] in reach or name == "halt" and args[0] == 12} |
+                  {back for to, back, _ in address_calls(body, tables).values() if to in reach})
 
 
 def changes_arguments(body):
@@ -401,13 +443,15 @@ def on_thread(amx, funcs, tables, stubs):
     leaves = set()  # can return without thread_attach
     before = None
     index = {f: {a: i for i, (a, _, _) in enumerate(body)} for f, body in funcs}
+    by_address = {at: call for _, body in funcs for at, call in address_calls(body, tables).items()}
     detaches = uses("thread_detach")
     while (detaches or called) and before != (len(called), len(leaves)):
         before = len(called), len(leaves)
         for f in called & set(stubs):
             called.update(stubs[f][1][1::2])
         for f, body in funcs:
-            if f not in called and f not in detaches and not any(name == "call" and args[0] in leaves for _, name, args in body):
+            if f not in called and f not in detaches and not any(
+                    name == "call" and args[0] in leaves or a in by_address and by_address[a][0] in leaves for a, name, args in body):
                 continue
             todo, seen = [(0, f in called)], set()
             while todo:
@@ -415,7 +459,9 @@ def on_thread(amx, funcs, tables, stubs):
                 if state in seen or i >= len(body):
                     continue
                 seen.add(state)
-                _, name, args = body[i]
+                at, name, args = body[i]
+                if at in by_address:
+                    name, args = "call", by_address[at][:1]
                 if name in ("sysreq.c", "sysreq.n"):
                     native = amx.natives[args[0]][0]
                     thread = native == "thread_detach" or thread and native not in ("thread_attach", "thread_fix")
@@ -429,9 +475,36 @@ def on_thread(amx, funcs, tables, stubs):
                     continue
                 to = tables[args[0]][1::2] if name == "switch" else args[:1] if name == "jump" or name in COND else []
                 todo += [(index[f][t], thread) for t in to if t in index[f]]
-                if name not in ("jump", "switch", "halt"):
+                if at in by_address:
+                    todo.append((index[f][by_address[at][1]], thread))
+                elif name not in ("jump", "switch", "halt"):
                     todo.append((i + 1, thread))
     return called & ({f for f, _ in funcs} | set(stubs))
+
+
+def unknown_calls(amx, funcs, calls, reach):
+    """Why a call to an address that is only known when it runs has to stay in Pawn, or None. It could be any function whose
+    address the script has somewhere, so none of those may do what a compiled caller can't handle."""
+    if any(name in ("thread_detach", "thread_fix") for name, _ in amx.natives):
+        return "calls an address, maybe on a PawnPlus thread"
+    if reach and any(uses_return_address(body) for _, body in funcs):
+        return "calls an address, and libraries can find that of a function that pauses"  # addressof in amx_assembly
+    odd = set(reach)
+    for f, body in funcs:
+        if uses_return_address(body) or skips_caller(body) or takes_register(body) or changes_arguments(body):
+            odd.add(f)
+    ends = {f for f, body in funcs if any(name == "halt" and args[0] == 0 for _, name, args in body)}
+    grew = True
+    while grew:
+        more = {f for f, cs in calls.items() if f not in ends and cs & ends}
+        ends |= more
+        grew = bool(more)
+    odd |= ends
+    known = {at for _, at in amx.publics} | {v for _, body in funcs for _, name, args in body
+                                             if name.startswith(("const", "push")) and not name.endswith((".s", ".adr")) for v in args}
+    if odd & known:  # a script's data can't start with the address of a function, there is no way to write that
+        return "calls an address, which can be a function that pauses or uses its caller"
+    return None
 
 
 def analyse(amx):
@@ -465,9 +538,14 @@ def analyse(amx):
     order = sorted(starts) + [len(amx.code) * 4]
     size = {a: b - a for a, b in zip(order, order[1:])}
     rewritten = {a for n, a in amx.publics if n in REWRITTEN}
+    anywhere = set()  # functions that call an address which is only known when they run
     for start, body in funcs:
-        calls[start] = {args[0] for _, name, args in body if name == "call"}
-        why = next(filter(None, (blocker(amx, name, args) for _, name, args in body)), None)
+        by_address = address_calls(body, tables)
+        calls[start] = {args[0] for _, name, args in body if name == "call"} | {to for to, _, _ in by_address.values() if to is not None}
+        if any(to is None for to, _, _ in by_address.values()):
+            anywhere.add(start)
+        fine = by_address.keys() | {at for _, _, at in by_address.values()}
+        why = next(filter(None, (blocker(amx, name, args) for a, name, args in body if a not in fine)), None)
         if start in rewritten:
             why = "rewritten at startup"
         if why is None and takes_register(body):
@@ -505,6 +583,10 @@ def analyse(amx):
         reach |= more
         grew = bool(more)
     threads = on_thread(amx, funcs, tables, stubs)
+    if anywhere - reason.keys():
+        why = unknown_calls(amx, funcs, calls, reach | threads)
+        if why:
+            reason.update({f: why for f in anywhere if f not in reason})
     room = redirect_size(ins)
     for f, body in funcs:
         if f in reach and f not in reason and size[f] >= room and \
@@ -537,6 +619,8 @@ def main():
     # Two older options: --no-inline-floats alone is the same as --slow-maths, with --fast-maths it only calls FLOAT_INLINE.
     slow, no_floats = "--slow-maths" in sys.argv, "--no-inline-floats" in sys.argv
     fast = {} if slow or no_floats and "--fast-maths" not in sys.argv else FAST_MATHS
+    if "--slow-strings" not in sys.argv:
+        fast = {**fast, **FAST_STRINGS}
     inline = {**({} if slow or no_floats else FLOAT_INLINE), **fast}
     windows = "--windows" in sys.argv
     plugin = "--plugin" in sys.argv  # leaves out the script's data, which only tests/host.cpp needs
@@ -594,9 +678,12 @@ def main():
             w(f"Regs f{start:x}(ucell stk) {{ return interpret({start}u, stk); }}")
             continue
         here = {a for a, _, _ in body}
+        by_address = address_calls(body, tables)
+        own_address = {at for _, _, at in by_address.values()}
         targets, loops = set(), False
         for a, name, args in body:
-            to = args[:1] if name == "jump" or name in COND else tables[args[0]][1::2] if name == "switch" else []
+            to = args[:1] if name == "jump" or name in COND else tables[args[0]][1::2] if name == "switch" else \
+                [by_address[a][1]] if a in by_address else []
             targets.update(to)
             loops |= any(t <= a for t in to)
         # Taking more off the stack than was put on it only happens in hand-written code.
@@ -609,7 +696,7 @@ def main():
         text = []
         w = text.append
         # A function that can pause gets a second version, which starts behind the pauses. The first one stays as fast as it was.
-        resumed = resume_points(amx, body, reach) if start in reach else []
+        resumed = resume_points(amx, body, tables, reach) if start in reach else []
         points_of.update({t: start for t in resumed})
         for points in [[], resumed] if resumed else [[]]:
             if points:
@@ -618,13 +705,21 @@ def main():
             else:
                 w(f"Regs f{start:x}(ucell stk) {{ {guard(start)}ucell pri=0, alt=0, frm; stk-=4; frm=stk; STKCHK({boundary(body, start, start + room)}u);")
             prev = None
+            behind = {back for to, back, _ in by_address.values() if to in reach} & set(points)
             for a, name, args in body:
                 if a in targets:
                     w(f"L{a:x}:;")
                     prev = None
+                if a in behind:
+                    w(f"R{a:x}:;")
                 x = f"{args[0]}u" if args else ""
                 if name in ("proc", "casetbl"):
                     pass
+                elif a in own_address:
+                    w(f"pri={a + 8}u;")
+                elif a in by_address:  # the return address is on the stack already
+                    to, back, _ = by_address[a]
+                    w(f"M(stk-4)=frm; {{ucell n=M(stk+4); Regs r={'call_address(pri,stk)' if to is None else f'f{to:x}(stk)'}; pri=r.pri; alt=r.alt; stk+=8+n;}} goto L{back:x};")
                 elif name == "call":
                     if args[0] not in starts:
                         sys.exit(f"call to non-function {args[0]:#x}")
@@ -663,7 +758,7 @@ def main():
                     w(CODE[name].format(*[f"{v}u" for v in args], at=f"{a}u"))
                 else:
                     sys.exit(f"no translation for {name}")
-                if a + 8 in points and name in ("sysreq.c", "call", "halt"):
+                if a + 8 in points and a + 8 not in behind and name in ("sysreq.c", "call", "halt"):
                     w(f"R{a + 8:x}:;")
                 prev = (name, args)
             for t in dead:
@@ -694,7 +789,7 @@ def main():
         0 if a not in bodies else 2 if a in reach and a not in reason else
         int(a in pawn_only or size[a] < room or resumes(amx, bodies[a], tables, ends[a]))) for a in sorted(starts)) + "};")
     # Functions that never call one in Pawn, whatever they call. Only those can run on a thread with sync_interrupt.
-    mixed = set(starts) if late else set(reason)
+    mixed = set(starts) if late else set(reason) | {f for f, body in funcs if any(to is None for to, _, _ in address_calls(body, tables).values())}
     grew = True
     while grew:
         more = {f for f, cs in calls.items() if f not in mixed and cs & mixed}
