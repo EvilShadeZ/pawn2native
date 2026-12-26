@@ -142,6 +142,7 @@ jobs:
           packages apt-get install
       - name: Download g++ and Python for Windows
         run: |
+          mkdir -p deps
           curl -sfL --retry 3 -o deps/winlibs.7z "$WINLIBS"
           curl -sfL --retry 3 -o deps/python.zip "$PYTHON"
           echo "$WINLIBS_SHA256  deps/winlibs.7z
