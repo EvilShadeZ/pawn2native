@@ -49,6 +49,11 @@ jobs:
           python3 tests/ysi_tests/run.py build deps/Server out/windows/ysi deps/ysi windows
           python3 tests/reports.py build deps/Server out/linux linux
           python3 tests/reports.py build deps/Server out/windows windows
+      - name: Compile test scripts with older releases
+        run: |
+          git fetch -q --depth 1 origin 'refs/tags/v*:refs/tags/v*'
+          python3 tests/old_releases.py build deps/Server out/linux/old linux
+          python3 tests/old_releases.py build deps/Server out/windows/old windows
       - name: Test
         run: python3 tests/compare.py run deps/Server out/linux out/pawn2native-loader.so
       - name: Test without direct_callbacks
@@ -58,6 +63,8 @@ jobs:
         run: python3 tests/reports.py deps/Server out/linux out/pawn2native-loader.so out/pawn2native-crashdetect.so
       - name: YSI tests
         run: python3 tests/ysi_tests/run.py run deps/Server out/linux/ysi out/pawn2native-loader.so
+      - name: Scripts from older releases
+        run: python3 tests/old_releases.py run deps/Server out/linux/old out/pawn2native-loader.so
       - uses: actions/upload-artifact@v4
         with: { name: loader-linux, path: out/pawn2native-loader.so }
       - uses: actions/upload-artifact@v4
@@ -67,7 +74,7 @@ jobs:
   windows:
     needs: linux
     runs-on: windows-2022
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -106,6 +113,8 @@ jobs:
         run: python tests/reports.py deps/Server out/windows out/pawn2native-loader.dll out/pawn2native-crashdetect.dll
       - name: YSI tests
         run: python tests/ysi_tests/run.py run deps/Server out/windows/ysi out/pawn2native-loader.dll
+      - name: Scripts from older releases
+        run: python tests/old_releases.py run deps/Server out/windows/old out/pawn2native-loader.dll
       - uses: actions/upload-artifact@v4
         with: { name: loader-windows, path: out/pawn2native-loader.dll }
       - uses: actions/upload-artifact@v4

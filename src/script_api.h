@@ -1,7 +1,8 @@
 // What a compiled script (.so or .dll in the scripts folder) offers to the loader component.
 #pragma once
-// The number of the format below. Raise it when loader and script can't work with an older one of the other any more:
-// both sides compare it, and tests/api_version.py checks that it isn't forgotten. It has to stay the first field.
+// The number of the format below, which every compiled script carries. It is not the release number: it only goes up when
+// this format changes, and tests/api_version.py checks that this isn't forgotten. A newer loader still has to run scripts
+// with an older number (OLDEST_API in loader.cpp), so add new fields at the end. It has to stay the first field.
 enum { PAWN2NATIVE_API = 3 };
 typedef void (*LogFn)(const char *, ...);
 typedef int (*ExecFn)(void *amx, int *result, int index); // amx_Exec

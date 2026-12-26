@@ -84,12 +84,13 @@ def maths_calls(work):
 
 
 def other_versions(work, target):
-    """The version script, built for the loader before and after this one."""
+    """The version script with a number too low and one too high for the loader."""
     if "PAWN2NATIVE" in os.environ:
         return  # a single file can't be changed
     header = (HERE.parent / "src/script_api.h").read_text()
     number = int(re.search(r"PAWN2NATIVE_API = (\d+)", header)[1])
-    for name, other in (("old", number - 1), ("new", number + 1)):
+    oldest = int(re.search(r"OLDEST_API = (\d+)", (HERE.parent / "src/loader.cpp").read_text())[1])
+    for name, other in (("old", oldest - 1), ("new", number + 1)):
         copy = work / f"tool-{name}"
         shutil.rmtree(copy, ignore_errors=True)
         shutil.copytree(HERE.parent / "src", copy / "src")
