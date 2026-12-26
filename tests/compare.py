@@ -26,8 +26,11 @@ TESTS = {"test": ("hello from pawn", "before bad index"), "tricks": ("tricks sta
          "rewrite": ("rewrite start", "before bad index"), "server": ("server start", "before bad index"),
          "errors": ("Bounds", "ERRORS done 1"),
          "opcodes": ("opcodes start", "opcodes end"), "changes": ("changes start", "changes end"),
-         "maths": ("maths start", "Native function failed"), "nested": ("nested start", "nested end"),
+         "strings": ("strings start", "strings end"), "maths": ("maths start", "Native function failed"), "nested": ("nested start", "nested end"),
          "address": ("address start", "before bad index"), "address-sleep": ("sleep start", "sleep end")}
+
+
+SLOW = ("maths", "strings")  # these are also built with --slow-maths and --slow-strings
 
 
 def build(server, work, target):
@@ -42,7 +45,7 @@ def build(server, work, target):
         if name not in ("empty", "changed"):
             ext = ".dll" if target == "windows" else ".so"
             # Both at the same time, they must not get in each other's way.
-            labels = {"plain": [], "embed": ["--embed"], **({"slow": ["--slow-maths"]} if name == "maths" else {})}
+            labels = {"plain": [], "embed": ["--embed"], **({"slow": [f"--slow-{name}"]} if name in SLOW else {})}
             running = [subprocess.Popen([*PAWN2NATIVE, str(work / f"{name}.amx"), "--target", target,
                                          "-o", str(work / label / (name + ext))] + options,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for label, options in labels.items()]
@@ -54,11 +57,12 @@ def build(server, work, target):
                 if name.startswith("address") and "left interpreted: 0 functions" not in out:
                     sys.exit(f"{name}: calls by address stayed in Pawn")
     maths_calls(work)
+    string_calls(work)
     other_versions(work, target)
 
 
 def maths_calls(work):
-    """With --slow-maths every maths native has to be called, as often as in the Pawn code. Otherwise none, except clamp for its error."""
+    """With --slow-maths every maths native has to be called, as often as in the Pawn code. Otherwise none, except the two that can fail, for their error."""
     sys.path.insert(0, str(HERE.parent / "src"))
     from amx2cpp import FAST_MATHS, FLOAT_INLINE, Amx, decode
     amx = Amx(str(work / "maths.amx"))
@@ -81,9 +85,21 @@ def maths_calls(work):
             f.unlink()
         for n in every:
             found = len(re.findall(rf"pri=sysreq\({natives.index(n)},", text))
-            if found != (pawn[n] if n in called or n == "clamp" else 0):
+            if found != (pawn[n] if n in called or n in ("clamp", "floatlog") else 0):
                 sys.exit(f"maths {options}: {found} calls of {n}, Pawn has {pawn[n]}")
         print(f"maths {' '.join(options) or 'by default'}: calls {len(called)} of {len(every)} maths natives", flush=True)
+
+
+def string_calls(work):
+    """The string natives are built in, and not with --slow-strings."""
+    for options, count in ([], 1), (["--slow-strings"], 0):
+        code = work / "calls.cpp"
+        subprocess.run([sys.executable, "-B", str(HERE.parent / "src/amx2cpp.py"), str(work / "strings.amx"), str(code), "--plugin", *options],
+                       check=True, stdout=subprocess.DEVNULL)
+        text = code.read_text()
+        code.unlink()
+        if any((f"{name}(M(stk+4)" in text) != count for name in ("text_length", "text_compare", "text_find")):
+            sys.exit(f"strings {options}: not the calls that were expected")
 
 
 def other_versions(work, target):
@@ -175,7 +191,7 @@ def compare(server, work, loader):
         if not expected or not expected[-1].startswith(end):
             sys.exit(f"{name}: the Pawn version did not finish")
         for label, script in (("plain", name), ("embed", "empty"), ("slow", name)):
-            if label == "slow" and name != "maths":
+            if label == "slow" and name not in SLOW:
                 continue
             if (name, label) == ("changes", "embed"):
                 continue  # looks for Pawn code that --embed leaves out

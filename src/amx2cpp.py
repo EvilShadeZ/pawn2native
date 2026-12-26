@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Proof of concept: translate a compiled Pawn .amx (file version 8, 32-bit cells) to C++.
 
-Usage: python3 amx2cpp.py in.amx out.cpp [--slow-maths] [--windows] [--pauses=native,native]
+Usage: python3 amx2cpp.py in.amx out.cpp [--slow-maths] [--slow-strings] [--windows] [--pauses=native,native]
 
 Every Pawn function becomes one C++ function. Globals, stack and heap stay in one
 AMX-style memory block (D), so all addresses mean the same as in the interpreter.
@@ -102,10 +102,20 @@ FAST_MATHS = {
     **{f"float{f}": f"pri=f2c(lib_{f}(radians(M(stk+4),M(stk+8))));" for f in ("sin", "cos", "tan")},
     **{f: f"pri=degrees(lib_{f}(c2f(M(stk+4))));" for f in ("asin", "acos", "atan")},
     "atan2": "pri=degrees(lib_atan2(c2f(M(stk+4)),c2f(M(stk+8))));",
+    "floatfract": "pri=ffract(M(stk+4));",
+    "floatpower": "pri=f2c(lib_pow(c2f(M(stk+4)),c2f(M(stk+8))));",
+    # no logarithm: a script error, the native reports it
+    "floatlog": "if(c2f(M(stk+4))<=0||c2f(M(stk+8))<=0) {call} else pri=flog(c2f(M(stk+4)),c2f(M(stk+8)));",
     "min": "pri=(cell)M(stk+4)<=(cell)M(stk+8)?M(stk+4):M(stk+8);",
     "max": "pri=(cell)M(stk+4)>=(cell)M(stk+8)?M(stk+4):M(stk+8);",
     # a minimum above the maximum is a script error, the native reports it
     "clamp": "if((cell)M(stk+8)>(cell)M(stk+12)) {call} else pri=clamp(M(stk+4),M(stk+8),M(stk+12));",
+}
+# Text, unless --slow-strings says to call these too. Packed strings and wrong addresses are left to the native.
+FAST_STRINGS = {
+    "strlen": "if(is_text(M(stk+4),stk)) pri=text_length(M(stk+4)); else {call}",
+    "strcmp": "{ucell r=text_compare(M(stk+4),M(stk+8),M(stk+12),(cell)M(stk+16),stk); if(r==NO_ANSWER) {call} else pri=r;}",
+    "strfind": "{ucell r=text_find(M(stk+4),M(stk+8),M(stk+12),(cell)M(stk+16),stk); if(r==NO_ANSWER) {call} else pri=r;}",
 }
 
 
@@ -609,6 +619,8 @@ def main():
     # Two older options: --no-inline-floats alone is the same as --slow-maths, with --fast-maths it only calls FLOAT_INLINE.
     slow, no_floats = "--slow-maths" in sys.argv, "--no-inline-floats" in sys.argv
     fast = {} if slow or no_floats and "--fast-maths" not in sys.argv else FAST_MATHS
+    if "--slow-strings" not in sys.argv:
+        fast = {**fast, **FAST_STRINGS}
     inline = {**({} if slow or no_floats else FLOAT_INLINE), **fast}
     windows = "--windows" in sys.argv
     plugin = "--plugin" in sys.argv  # leaves out the script's data, which only tests/host.cpp needs

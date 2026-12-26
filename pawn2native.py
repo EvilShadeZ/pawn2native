@@ -63,6 +63,7 @@ def main():
     p.add_argument("--work", type=Path, help="folder for intermediate files, reused to skip unchanged work")
     p.add_argument("--slow-maths", action="store_true",
                    help="call all maths natives instead of building them in, for scripts with a hook on one of them")
+    p.add_argument("--slow-strings", action="store_true", help="the same for strcmp, strfind and strlen")
     p.add_argument("--no-inline-floats", action="store_true", help=argparse.SUPPRESS)  # these two are from before --slow-maths
     p.add_argument("--fast-maths", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--pauses", metavar="NATIVES", help="natives of plugins that pause the script (A,B). The code after them then runs compiled too. "
@@ -141,7 +142,7 @@ def script(a, tmp):
         folder = folder.parent / "scripts"
     out = a.output or folder / f"{name}{'.dll' if windows else '.so'}"
     maths = [o for o, on in (("--slow-maths", a.slow_maths), ("--no-inline-floats", a.no_inline_floats), ("--fast-maths", a.fast_maths)) if on]
-    options = maths + (["--pauses=" + ",".join(sorted(set(a.pauses.replace(" ", "").split(","))))] if a.pauses else [])
+    options = maths + ["--slow-strings"] * a.slow_strings + (["--pauses=" + ",".join(sorted(set(a.pauses.replace(" ", "").split(","))))] if a.pauses else [])
     # Builds that differ in more than the script's contents can run at the same time, so they don't share a folder.
     unique = zlib.crc32(repr((str(a.amx.resolve()), a.embed, options)).encode())
     work = a.work or tmp / f"scripts-{a.target}" / f"{re.sub(r'[^!-~]', '_', name)}-{unique:08x}"

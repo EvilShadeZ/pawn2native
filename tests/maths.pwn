@@ -11,7 +11,7 @@ new const Odd[] = {
 };
 new const Names[][] = { "floatsqroot", "floatabs", "round", "floor", "ceil", "tozero", "method 7", "sin", "sin degrees", "sin grades",
 	"cos", "cos degrees", "cos grades", "tan", "tan degrees", "tan grades", "asin", "acos", "atan", "atan2", "min", "max", "clamp",
-	"add", "subtract", "multiply", "divide", "float", "compare" };
+	"add", "subtract", "multiply", "divide", "float", "compare", "fraction", "power", "logarithm", "logarithm 10" };
 new Sums[sizeof Names];
 
 Calculate(which, a, b, c)
@@ -48,6 +48,10 @@ Calculate(which, a, b, c)
 		case 26: return _:(f / Float:b);
 		case 27: return _:float(a);
 		case 28: return floatcmp(f, Float:b);
+		case 29: return _:floatfract(f);
+		case 30: return _:floatpower(f, Float:b);
+		case 31: return f <= 0.0 || Float:b <= 0.0 ? 0 : _:floatlog(f, Float:b);
+		case 32: return f <= 0.0 ? 0 : _:floatlog(f);
 	}
 	return 0;
 }
@@ -61,6 +65,7 @@ public OnGameModeInit()
 	for (new i; i < sizeof Odd; i++)
 	{
 		for (new n; n < 20; n++) printf("%s %x: %x", Names[n], Odd[i], Calculate(n, Odd[i], Odd[(i + 7) % sizeof Odd], 0));
+		for (new n = 29; n < sizeof Names; n++) printf("%s %x: %x", Names[n], Odd[i], Calculate(n, Odd[i], Odd[(i + 7) % sizeof Odd], 0));
 		for (new j; j < sizeof Odd; j++) for (new k; k < sizeof Odd; k++) All(Odd[i], Odd[j], Odd[k]);
 	}
 	new seed = 1;
