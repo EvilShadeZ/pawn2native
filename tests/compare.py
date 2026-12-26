@@ -89,8 +89,8 @@ def other_versions(work, target):
         return  # a single file can't be changed
     header = (HERE.parent / "src/script_api.h").read_text()
     number = int(re.search(r"PAWN2NATIVE_API = (\d+)", header)[1])
-    oldest, newest = (int(re.search(rf"int {n} = (\d+)", (HERE.parent / "src/loader.cpp").read_text())[1]) for n in ("OLDEST", "VERSION"))
-    for name, other in (("old", oldest - 1), ("new", newest + 1)):
+    oldest = int(re.search(r"int OLDEST = (\d+)", (HERE.parent / "src/loader.cpp").read_text())[1])
+    for name, other in (("old", oldest - 1), ("new", number + 1)):
         copy = work / f"tool-{name}"
         shutil.rmtree(copy, ignore_errors=True)
         shutil.copytree(HERE.parent / "src", copy / "src")

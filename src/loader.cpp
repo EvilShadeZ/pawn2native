@@ -25,12 +25,9 @@
 #endif
 #include "hook.h"
 
-// The loader's version: 1 higher in every release where the loader has changed. Only for us, people just get the newest one. It runs
-// scripts that need any loader from OLDEST up to itself. When a script's number goes up, look at everything the loader reads from
-// a script: an older one doesn't have the new parts. Releases 0.2.0 to 0.6.0 all had loader 3, 0.1.0 had 1 without a checksum.
-static const int VERSION = 4;
+// The loader runs scripts that expect any loader from this one up to itself (PAWN2NATIVE_API). When the loader changes, look at
+// everything it reads from a script: an older one doesn't have the new parts. Scripts of 0.2.0 to 0.6.0 say 3, 0.1.0 had 1.
 static const int OLDEST = 3;
-static_assert(PAWN2NATIVE_API <= VERSION, "scripts need a loader that doesn't exist yet");
 static const char FOLDER[] = "scripts";
 static const int WATCH_TICKS = 200; // about a second: some libraries wait a few ticks before they change the script
 
@@ -100,7 +97,7 @@ static void wrongVersion(const std::string &file, int needs) {
 	logLine("%s", line);
 	logLine("%s", line);
 	logLine("[pawn2native] ##");
-	if (needs > VERSION) {
+	if (needs > PAWN2NATIVE_API) {
 		logLine("[pawn2native] ##   YOUR LOADER IS TOO OLD FOR THIS SCRIPT:  %s", file.c_str());
 		logLine("[pawn2native] ##");
 		logLine("[pawn2native] ##   HOW TO FIX IT:");
@@ -256,7 +253,7 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 	bool ticked = false;
 
 	StringView componentName() const override { return "Compiled script loader"; }
-	SemanticVersion componentVersion() const override { return SemanticVersion(VERSION, 0, 0, 0); }
+	SemanticVersion componentVersion() const override { return SemanticVersion(PAWN2NATIVE_API, 0, 0, 0); }
 	void onLoad(ICore *core) override {
 		g_core = core;
 		core->getEventDispatcher().addEventHandler(this);
@@ -277,7 +274,7 @@ struct ScriptLoader final : IComponent, PawnEventHandler, CoreEventHandler {
 			}
 			auto get = (const CompiledScriptApi *(*)())findSymbol(library, "pawn2native_script");
 			const CompiledScriptApi *api = get ? get() : nullptr;
-			if (!api || api->version < OLDEST || api->version > VERSION) {
+			if (!api || api->version < OLDEST || api->version > PAWN2NATIVE_API) {
 				if (api) wrongVersion(file, api->version);
 				else logLine("[pawn2native] %s isn't a script compiled by pawn2native, ignoring it", file.c_str());
 				closeLibrary(library);
